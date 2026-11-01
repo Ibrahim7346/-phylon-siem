@@ -113,3 +113,78 @@ def test_incident_uses_highest_detection_severity():
 def test_invalid_correlation_window_is_rejected():
     with pytest.raises(ValueError):
         correlate_detections([], window_seconds=0)
+
+
+def test_correlates_detections_from_same_host():
+    detections = [
+        make_detection(
+            "PHY-PROC-001",
+            0,
+            source_ip=None,
+            username=None,
+            event_id="process-event",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-NET-001",
+            5,
+            source_ip=None,
+            username=None,
+            event_id="network-event",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+    ]
+
+    incidents = correlate_detections(detections)
+
+    assert len(incidents) == 1
+    assert incidents[0].source_host == "WORKSTATION-01"
+    assert incidents[0].correlation_basis == "source_host"
+    assert set(incidents[0].rule_ids) == {
+        "PHY-PROC-001",
+        "PHY-NET-001",
+    }
+
+
+def test_does_not_correlate_different_hosts():
+    detections = [
+        make_detection(
+            "PHY-PROC-001", 0
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-NET-001", 2, event_id="event-2"
+        ).model_copy(update={"source_host": "WORKSTATION-02"}),
+    ]
+
+    assert correlate_detections(detections) == []
+
+
+def test_host_correlation_rejects_conflicting_usernames():
+    detections = [
+        make_detection(
+            "PHY-PROC-001", 0, username="alice"
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-NET-001", 2, username="bob", event_id="event-2"
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+    ]
+
+    assert correlate_detections(detections) == []
+
+
+def test_host_correlation_rejects_conflicting_source_ips():
+    detections = [
+        make_detection(
+            "PHY-PROC-001", 0, source_ip="192.168.1.10"
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-NET-001",
+            2,
+            source_ip="192.168.1.20",
+            event_id="event-2",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+    ]
+
+    assert correlate_detections(detections) == []

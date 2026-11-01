@@ -19,12 +19,28 @@ class DetectionEngine:
     """
 
     def __init__(self, rules: list[DetectionRule] | None = None):
-        self.rules = rules or []
+        self.rules = list(rules) if rules is not None else []
         self._seen_detections: set[tuple] = set()
 
     def register_rule(self, rule: DetectionRule) -> None:
         """Register an additional detection rule."""
         self.rules.append(rule)
+
+    @staticmethod
+    def _fingerprint(detection: Detection) -> tuple:
+        """Build a fingerprint from detection context and evidence."""
+
+        return (
+            detection.rule_id,
+            detection.source_host,
+            detection.source_ip,
+            detection.destination_ip,
+            detection.username,
+            detection.process_name,
+            detection.event_category,
+            detection.event_action,
+            tuple(sorted(detection.event_ids)),
+        )
 
     def process(
         self,
@@ -38,12 +54,7 @@ class DetectionEngine:
             detections = rule(events)
 
             for detection in detections:
-                fingerprint = (
-                    detection.rule_id,
-                    detection.source_ip,
-                    detection.username,
-                    tuple(sorted(detection.event_ids)),
-                )
+                fingerprint = self._fingerprint(detection)
 
                 if fingerprint in self._seen_detections:
                     continue
