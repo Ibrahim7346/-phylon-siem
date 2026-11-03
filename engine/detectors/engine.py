@@ -22,6 +22,14 @@ class DetectionEngine:
         self.rules = list(rules) if rules is not None else []
         self._seen_detections: set[tuple] = set()
 
+    def snapshot_state(self) -> set[tuple]:
+        """Return a copy of the current deduplication state."""
+        return self._seen_detections.copy()
+
+    def restore_state(self, snapshot: set[tuple]) -> None:
+        """Restore deduplication state after a failed transaction."""
+        self._seen_detections = snapshot.copy()
+
     def register_rule(self, rule: DetectionRule) -> None:
         """Register an additional detection rule."""
         self.rules.append(rule)
