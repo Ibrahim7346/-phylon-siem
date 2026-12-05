@@ -1,7 +1,7 @@
 import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { getCurrentAnalyst, getStoredToken, login, logout, getDetections, getIncidents, getIncidentTimeline, getEvents, getEventDetail } from './api'
-import type { Analyst, Detection, Incident, IncidentAuditEvent, EventRecord, EventRecordDetail } from './types'
+import { getCurrentAnalyst, getStoredToken, login, logout, getDetections, getDetectionDetail, getIncidents, getIncidentTimeline, getEvents, getEventDetail } from './api'
+import type { Analyst, Detection, DetectionDetail, Incident, IncidentAuditEvent, EventRecord, EventRecordDetail } from './types'
 import './App.css'
 
 function SeverityBadge({ severity }: { severity: string }) {
@@ -48,7 +48,10 @@ function App() {
   const [dataError, setDataError] = useState('')
   const [activeView, setActiveView] = useState('overview')
   const [selectedIncident, setSelectedIncident] = useState<Incident | null>(null)
-  const [selectedDetection, setSelectedDetection] = useState<Detection | null>(null)
+  const [selectedDetection, setSelectedDetection] = useState<DetectionDetail | null>(null)
+  const [detectionDetailLoading, setDetectionDetailLoading] = useState(false)
+  const [detectionDetailError, setDetectionDetailError] = useState('')
+  const detectionRequestId = useRef(0)
   const [detectionSearch, setDetectionSearch] = useState('')
   const [severityFilter, setSeverityFilter] = useState('all')
 
@@ -115,16 +118,40 @@ function App() {
     setTimelineError('')
   }
 
-  function handleSelectDetection(detection: Detection) {
-    setSelectedDetection(detection)
+  async function handleSelectDetection(detection: Detection) {
+    const requestId = ++detectionRequestId.current
+    setSelectedDetection(null)
+    setDetectionDetailError('')
+    setDetectionDetailLoading(true)
     setActiveView('detections')
+
+    try {
+      const detail = await getDetectionDetail(detection.detection_id)
+      if (requestId === detectionRequestId.current) {
+        setSelectedDetection(detail)
+      }
+    } catch (err) {
+      if (requestId === detectionRequestId.current) {
+        setDetectionDetailError(
+          err instanceof Error ? err.message : 'Unable to load detection evidence.',
+        )
+      }
+    } finally {
+      if (requestId === detectionRequestId.current) {
+        setDetectionDetailLoading(false)
+      }
+    }
   }
 
   function handleCloseDetection() {
+    detectionRequestId.current += 1
     setSelectedDetection(null)
+    setDetectionDetailLoading(false)
+    setDetectionDetailError('')
   }
 
   async function handleSelectEvent(event: EventRecord) {
+    setActiveView('events')
     const requestId = ++eventRequestId.current
     setSelectedEvent(null)
     setEventError('')
@@ -448,6 +475,19 @@ function App() {
               </div>
             </section>
           )}
+          {activeView === 'detections' && detectionDetailLoading && (
+            <section className="data-panel">
+              <p className="timeline-message">Loading detection evidence...</p>
+            </section>
+          )}
+          {activeView === 'detections' && detectionDetailError && !selectedDetection && (
+            <section className="data-panel">
+              <div className="data-error" role="alert">{detectionDetailError}</div>
+              <button className="back-button" onClick={handleCloseDetection}>
+                ← Back to detections
+              </button>
+            </section>
+          )}
           {activeView === 'detections' && selectedDetection && (
             <section className="investigation-view">
               <div className="investigation-header">
@@ -525,15 +565,51 @@ function App() {
                 </div>
 
                 <div className="investigation-section">
-                  <h3>Associated event IDs</h3>
-                  {selectedDetection.event_ids.length ? (
-                    <div className="id-list">
-                      {selectedDetection.event_ids.map((id) => (
-                        <code className="id-chip" key={id}>{id}</code>
-                      ))}
+                  <div className="table-heading">
+                    <div>
+                      <h3>Associated source events</h3>
+                      <p>Source records linked to this detection · Select an event to inspect its evidence</p>
+                    </div>
+                    <span className="record-count">{selectedDetection.events.length} events</span>
+                  </div>
+
+                  {selectedDetection.events.length ? (
+                    <div className="table-scroll">
+                      <table>
+                        <thead>
+                          <tr>
+                            <th>EVENT ID</th>
+                            <th>SOURCE TYPE</th>
+                            <th>HOST</th>
+                            <th>CATEGORY</th>
+                            <th>ACTION</th>
+                            <th>TIMESTAMP</th>
+                          </tr>
+                        </thead>
+                        <tbody>
+                          {selectedDetection.events.map((event) => (
+                            <tr key={event.event_id}>
+                              <td>
+                                <button
+                                  className="incident-link"
+                                  onClick={() => handleSelectEvent(event)}
+                                >
+                                  {event.event_id.slice(0, 16)}
+                                </button>
+                                <small className="mono">{event.content_hash.slice(0, 12)}</small>
+                              </td>
+                              <td>{event.source_type}</td>
+                              <td>{eventField(event, 'host', 'hostname', 'source_host')}</td>
+                              <td>{eventField(event, 'event_category', 'category')}</td>
+                              <td>{eventField(event, 'event_action', 'action')}</td>
+                              <td>{formatDate(event.event_timestamp)}</td>
+                            </tr>
+                          ))}
+                        </tbody>
+                      </table>
                     </div>
                   ) : (
-                    <p className="timeline-message">No associated event IDs.</p>
+                    <p className="timeline-message">No linked source event records were returned.</p>
                   )}
                 </div>
 

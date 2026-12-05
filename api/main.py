@@ -25,6 +25,8 @@ from engine.auth.tokens import hash_session_token
 from engine.database.models import (
     AnalystSession,
     AnalystUser,
+    DetectionEvent,
+    DetectionRecord,
     EventRecord,
     SecurityAuditEvent,
 )
@@ -52,6 +54,7 @@ from api.schemas import (
     AnalystResponse,
     AnalystTokenResponse,
     AnalystUpdateRequest,
+    DetectionDetailResponse,
     DetectionResponse,
     EventBatchRequest,
     EventRecordDetailResponse,
@@ -667,6 +670,45 @@ def create_app(
             DetectionResponse.model_validate(record)
             for record in records
         ]
+
+    @app.get(
+        "/api/v1/detections/{detection_id}",
+        response_model=DetectionDetailResponse,
+        tags=["Detections"],
+    )
+    def get_detection_detail(
+        detection_id: str,
+        analyst=Depends(require_roles("admin", "analyst", "read_only")),
+        session: Session = Depends(get_session),
+    ):
+        detection = session.get(DetectionRecord, detection_id)
+
+        if detection is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Detection not found.",
+            )
+
+        events = session.scalars(
+            select(EventRecord)
+            .join(
+                DetectionEvent,
+                DetectionEvent.event_id == EventRecord.event_id,
+            )
+            .where(DetectionEvent.detection_id == detection_id)
+            .order_by(
+                EventRecord.event_timestamp.desc(),
+                EventRecord.event_id,
+            )
+        ).all()
+
+        return {
+            **DetectionResponse.model_validate(detection).model_dump(),
+            "events": [
+                EventRecordResponse.model_validate(event)
+                for event in events
+            ],
+        }
 
     @app.get(
         "/api/v1/incidents",

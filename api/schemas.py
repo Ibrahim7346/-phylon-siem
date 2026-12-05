@@ -150,6 +150,12 @@ class DetectionResponse(BaseModel):
     created_at: datetime
 
 
+class DetectionDetailResponse(DetectionResponse):
+    """Detection with its supporting stored event evidence."""
+
+    events: list[EventRecordResponse]
+
+
 class IncidentResponse(BaseModel):
     """Public API representation of a stored incident."""
 

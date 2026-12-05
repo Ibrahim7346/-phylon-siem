@@ -411,6 +411,59 @@ def test_get_event_detail_returns_404_for_unknown_event(
     assert response.status_code == 404
 
 
+
+def test_get_detection_detail_returns_linked_event_evidence(
+    client,
+    analyst_headers,
+):
+    events = make_failed_attempts()
+    payload = [event.model_dump(mode="json") for event in events]
+
+    ingestion = client.post("/api/v1/events", json={"events": payload})
+    assert ingestion.status_code == 200
+
+    detection_id = ingestion.json()["detections"][0]["detection_id"]
+
+    response = client.get(
+        f"/api/v1/detections/{detection_id}",
+        headers=analyst_headers,
+    )
+
+    assert response.status_code == 200
+    result = response.json()
+
+    assert result["detection_id"] == detection_id
+    assert result["rule_id"] == "PHY-AUTH-001"
+    assert len(result["events"]) == len(events)
+
+    returned_ids = {event["event_id"] for event in result["events"]}
+    expected_ids = {event.event_id for event in events}
+    assert returned_ids == expected_ids
+
+    for event in result["events"]:
+        assert "raw_payload" not in event
+        assert event["content_hash"]
+        assert event["normalized_payload"]
+
+
+def test_get_detection_detail_requires_authentication(client):
+    response = client.get("/api/v1/detections/nonexistent-detection")
+
+    assert response.status_code == 401
+
+
+def test_get_detection_detail_returns_404_for_unknown_detection(
+    client,
+    analyst_headers,
+):
+    response = client.get(
+        "/api/v1/detections/nonexistent-detection",
+        headers=analyst_headers,
+    )
+
+    assert response.status_code == 404
+
+
 def test_list_detections(client, analyst_headers):
     events = [
         event.model_dump(mode="json")

@@ -48,6 +48,10 @@ export interface Detection {
   created_at: string
 }
 
+export interface DetectionDetail extends Detection {
+  events: EventRecord[]
+}
+
 export interface Incident {
   incident_id: string
   title: string

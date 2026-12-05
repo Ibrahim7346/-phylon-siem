@@ -2,6 +2,7 @@ import type {
   Analyst,
   AnalystTokenResponse,
   Detection,
+  DetectionDetail,
   EventSeverity,
   EventRecord,
   EventRecordDetail,
@@ -111,6 +112,14 @@ export function getDetections(filters: {
 
   const query = params.toString()
   return request<Detection[]>(`/detections${query ? `?${query}` : ''}`)
+}
+
+export function getDetectionDetail(
+  detectionId: string,
+): Promise<DetectionDetail> {
+  return request<DetectionDetail>(
+    `/detections/${encodeURIComponent(detectionId)}`,
+  )
 }
 
 export function getIncidents(filters: {
