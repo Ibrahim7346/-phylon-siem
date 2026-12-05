@@ -124,3 +124,64 @@ def test_engine_distinguishes_different_source_hosts():
     detections = engine.process([])
 
     assert len(detections) == 2
+
+
+def test_detection_id_is_stable_across_engine_restarts():
+    events = make_failed_attempts()
+
+    first_engine = DetectionEngine(rules=[detect_brute_force])
+    second_engine = DetectionEngine(rules=[detect_brute_force])
+
+    first_detections = first_engine.process(events)
+    second_detections = second_engine.process(events)
+
+    assert len(first_detections) == 1
+    assert len(second_detections) == 1
+
+    assert (
+        first_detections[0].detection_id
+        == second_detections[0].detection_id
+    )
+
+
+from engine.detectors.windows_log_clearing import (
+    detect_windows_log_clearing,
+)
+from tests.test_windows_log_clearing import make_log_clear_event
+
+
+def test_engine_executes_windows_log_clearing_rule():
+    engine = DetectionEngine(
+        rules=[detect_windows_log_clearing]
+    )
+
+    detections = engine.process([
+        make_log_clear_event()
+    ])
+
+    assert len(detections) == 1
+    assert detections[0].rule_id == "PHY-WIN-LOG-001"
+    assert detections[0].severity.value == "high"
+
+
+def test_engine_suppresses_duplicate_windows_log_clearing_detection():
+    engine = DetectionEngine(
+        rules=[detect_windows_log_clearing]
+    )
+
+    events = [make_log_clear_event()]
+
+    first_result = engine.process(events)
+    second_result = engine.process(events)
+
+    assert len(first_result) == 1
+    assert second_result == []
+
+def test_deterministic_detection_id_has_database_compatible_length():
+    engine = DetectionEngine(rules=[detect_brute_force])
+
+    detections = engine.process(make_failed_attempts())
+
+    assert len(detections) == 1
+    assert detections[0].detection_id.startswith("det-")
+    assert len(detections[0].detection_id) == 68

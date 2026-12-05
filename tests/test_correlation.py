@@ -188,3 +188,204 @@ def test_host_correlation_rejects_conflicting_source_ips():
     ]
 
     assert correlate_detections(detections) == []
+
+
+def test_matches_existing_host_incident():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection(
+        "PHY-NET-001", 5
+    ).model_copy(update={"source_host": "WORKSTATION-01"})
+
+    assert detection_matches_incident(
+        detection,
+        correlation_basis="source_host",
+        source_host="WORKSTATION-01",
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+    )
+
+
+def test_host_incident_rejects_conflicting_username():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection(
+        "PHY-NET-001", 5, username="another_user"
+    ).model_copy(update={"source_host": "WORKSTATION-01"})
+
+    assert not detection_matches_incident(
+        detection,
+        correlation_basis="source_host",
+        source_host="WORKSTATION-01",
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+    )
+
+
+def test_account_incident_requires_exact_account_identity():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection(
+        "PHY-NET-001", 5
+    )
+
+    assert detection_matches_incident(
+        detection,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+    )
+
+    conflicting = detection.model_copy(
+        update={"username": "another_user"}
+    )
+
+    assert not detection_matches_incident(
+        conflicting,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+    )
+
+
+def test_account_incident_rejects_detection_with_host_identity():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection(
+        "PHY-NET-001", 5
+    ).model_copy(update={"source_host": "WORKSTATION-01"})
+
+    assert not detection_matches_incident(
+        detection,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+    )
+
+
+def test_matching_accepts_detection_at_window_boundary():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection("PHY-NET-001", 10)
+
+    assert detection_matches_incident(
+        detection,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+        window_seconds=600,
+    )
+
+
+def test_matching_accepts_out_of_order_detection_within_window():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection("PHY-NET-001", -5)
+
+    assert detection_matches_incident(
+        detection,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+        window_seconds=600,
+    )
+
+
+def test_matching_rejects_detection_outside_window():
+    from engine.correlation.engine import detection_matches_incident
+
+    detection = make_detection("PHY-NET-001", 11)
+
+    assert not detection_matches_incident(
+        detection,
+        correlation_basis="source_ip_and_username",
+        source_host=None,
+        source_ip="192.168.1.100",
+        username="admin",
+        first_seen=BASE_TIME,
+        last_seen=BASE_TIME,
+        window_seconds=600,
+    )
+
+
+def test_correlates_separate_activity_clusters_for_same_account():
+    detections = [
+        make_detection("PHY-AUTH-001", 0, event_id="cluster-one-auth"),
+        make_detection("PHY-PROC-001", 5, event_id="cluster-one-process"),
+        make_detection("PHY-AUTH-002", 30, event_id="cluster-two-auth"),
+        make_detection("PHY-NET-001", 35, event_id="cluster-two-network"),
+    ]
+
+    incidents = correlate_detections(detections, window_seconds=600)
+
+    assert len(incidents) == 2
+    assert {
+        frozenset(incident.event_ids)
+        for incident in incidents
+    } == {
+        frozenset({"cluster-one-auth", "cluster-one-process"}),
+        frozenset({"cluster-two-auth", "cluster-two-network"}),
+    }
+
+
+def test_host_windows_with_conflicting_identities_are_not_merged():
+    detections = [
+        make_detection(
+            "PHY-AUTH-001",
+            0,
+            username="alice",
+            event_id="alice-event",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-PROC-001",
+            10,
+            source_ip=None,
+            username=None,
+            event_id="unknown-identity-event",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+
+        make_detection(
+            "PHY-NET-001",
+            20,
+            username="bob",
+            event_id="bob-event",
+        ).model_copy(update={"source_host": "WORKSTATION-01"}),
+    ]
+
+    incidents = correlate_detections(
+        detections,
+        window_seconds=600,
+    )
+
+    assert len(incidents) == 2
+    assert {incident.username for incident in incidents} == {
+        "alice",
+        "bob",
+    }
+    assert {
+        frozenset(incident.event_ids)
+        for incident in incidents
+    } == {
+        frozenset({"alice-event", "unknown-identity-event"}),
+        frozenset({"unknown-identity-event", "bob-event"}),
+    }

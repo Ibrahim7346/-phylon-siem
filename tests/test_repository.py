@@ -12,16 +12,35 @@ from engine.database.models import (
     DetectionRecord,
     IncidentRecord,
     IncidentDetection,
+    CollectorCheckpoint,
+    EventRecord,
+    IncidentAuditEvent,
 )
 from engine.database.repository import (
     DuplicateRecordError,
     MissingDetectionError,
     get_detection,
     get_incident,
+    list_detections,
+    list_incidents,
+    list_incident_audit_events,
     save_detection,
+    save_event,
+    save_detection_if_absent,
     save_incident,
+    enrich_incident,
+    IncidentResolvedError,
+    DetectionAlreadyAssignedError,
+    IncidentCorrelationMismatchError,
+    get_collector_checkpoint,
+    checkpoint_snapshot,
+    CheckpointConflictError,
+    save_collector_checkpoint,
+    save_journal_checkpoint,
 )
 from engine.models.detection import Detection
+from engine.models.collected_event import CollectedEvent
+from engine.models.event import SecurityEvent
 from engine.models.event import EventSeverity
 from engine.models.incident import Incident
 
@@ -114,6 +133,88 @@ def test_duplicate_detection_is_rejected(session):
 
     with pytest.raises(DuplicateRecordError):
         save_detection(session, detection)
+
+
+def test_save_detection_if_absent_is_idempotent(session):
+    detection = make_detection()
+
+    first_record, first_created = save_detection_if_absent(
+        session,
+        detection,
+    )
+    second_record, second_created = save_detection_if_absent(
+        session,
+        detection,
+    )
+
+    assert first_created is True
+    assert second_created is False
+    assert first_record.detection_id == second_record.detection_id
+
+    count = session.scalar(
+        select(func.count()).select_from(DetectionRecord)
+    )
+    assert count == 1
+
+
+def test_save_detection_if_absent_recovers_from_duplicate_conflict(
+    session,
+    monkeypatch,
+):
+    import engine.database.repository as repository
+
+    detection = make_detection()
+    original_record = save_detection(session, detection)
+    session.commit()
+
+    original_get = session.get
+    first_lookup = True
+
+    def simulate_competing_insert(entity, identity, *args, **kwargs):
+        nonlocal first_lookup
+
+        if entity is DetectionRecord and first_lookup:
+            first_lookup = False
+            return None
+
+        return original_get(entity, identity, *args, **kwargs)
+
+    monkeypatch.setattr(session, "get", simulate_competing_insert)
+
+    record, created = repository.save_detection_if_absent(
+        session,
+        detection,
+    )
+
+    assert record.detection_id == original_record.detection_id
+    assert created is False
+
+
+def test_save_detection_if_absent_propagates_unrelated_integrity_error(
+    session,
+    monkeypatch,
+):
+    import engine.database.repository as repository
+
+    def fail_with_integrity_error(*args, **kwargs):
+        raise IntegrityError(
+            "INSERT",
+            {},
+            Exception("simulated unrelated constraint violation"),
+        )
+
+    monkeypatch.setattr(
+        repository,
+        "save_detection",
+        fail_with_integrity_error,
+    )
+
+    with pytest.raises(IntegrityError, match="simulated unrelated"):
+        repository.save_detection_if_absent(
+            session,
+            make_detection(),
+        )
+
 
 
 def test_save_and_retrieve_incident_with_relationships(session):
@@ -510,3 +611,1017 @@ def test_database_rejects_incident_with_invalid_timestamp_order(session):
     session.add(record)
     with pytest.raises(IntegrityError):
         session.flush()
+
+def test_list_detections_orders_newest_first_and_paginates(session):
+    now = datetime.now(timezone.utc)
+    detections = [
+        make_detection(
+            first_seen=now.replace(microsecond=value),
+            last_seen=now.replace(microsecond=value),
+        )
+        for value in (100, 200, 300)
+    ]
+
+    for detection in detections:
+        save_detection(session, detection)
+    session.commit()
+
+    first_page = list_detections(session, limit=2, offset=0)
+    second_page = list_detections(session, limit=2, offset=2)
+
+    assert [item.detection_id for item in first_page] == [
+        detections[2].detection_id,
+        detections[1].detection_id,
+    ]
+    assert [item.detection_id for item in second_page] == [
+        detections[0].detection_id,
+    ]
+
+
+def test_list_detections_filters_by_severity(session):
+    high = make_detection(severity=EventSeverity.HIGH)
+    low = make_detection(severity=EventSeverity.LOW)
+
+    save_detection(session, high)
+    save_detection(session, low)
+    session.commit()
+
+    results = list_detections(session, severity="low")
+
+    assert len(results) == 1
+    assert results[0].detection_id == low.detection_id
+
+
+def test_list_incidents_filters_and_paginates(session):
+    now = datetime.now(timezone.utc)
+    incidents = []
+
+    for index, (severity, status) in enumerate([
+        (EventSeverity.HIGH, "open"),
+        (EventSeverity.LOW, "open"),
+        (EventSeverity.HIGH, "resolved"),
+    ]):
+        first = make_detection(
+            rule_id=f"PHY-TEST-{index}-A",
+            event_ids=[f"event-{index}-A"],
+        )
+        second = make_detection(
+            rule_id=f"PHY-TEST-{index}-B",
+            event_ids=[f"event-{index}-B"],
+        )
+
+        save_detection(session, first)
+        save_detection(session, second)
+
+        incident = make_incident([
+            first.detection_id,
+            second.detection_id,
+        ])
+        incident.severity = severity
+        incident.rule_ids = [first.rule_id, second.rule_id]
+        incident.event_ids = first.event_ids + second.event_ids
+        incident.first_seen = now.replace(microsecond=index * 100)
+        incident.last_seen = incident.first_seen
+
+        record = save_incident(session, incident)
+        record.status = status
+        incidents.append(incident)
+
+    session.commit()
+
+    high_results = list_incidents(session, severity="high")
+    resolved_results = list_incidents(session, status="resolved")
+    first_page = list_incidents(session, limit=2, offset=0)
+    second_page = list_incidents(session, limit=2, offset=2)
+
+    assert {item.incident_id for item in high_results} == {
+        incidents[0].incident_id,
+        incidents[2].incident_id,
+    }
+    assert [item.incident_id for item in resolved_results] == [
+        incidents[2].incident_id,
+    ]
+    assert [item.incident_id for item in first_page] == [
+        incidents[2].incident_id,
+        incidents[1].incident_id,
+    ]
+    assert [item.incident_id for item in second_page] == [
+        incidents[0].incident_id,
+    ]
+
+
+
+def test_save_collector_checkpoint(session):
+    checkpoint = save_collector_checkpoint(
+        session,
+        source_id="linux-auth:/var/log/auth.log",
+        device_id=123,
+        inode=456,
+        byte_offset=1024,
+        content_fingerprint="a" * 64,
+        expected_checkpoint=None,
+    )
+
+    assert checkpoint.source_id == "linux-auth:/var/log/auth.log"
+    assert checkpoint.device_id == 123
+    assert checkpoint.inode == 456
+    assert checkpoint.byte_offset == 1024
+    assert checkpoint.content_fingerprint == "a" * 64
+
+
+def test_get_collector_checkpoint(session):
+    save_collector_checkpoint(
+        session,
+        source_id="linux-auth:/var/log/auth.log",
+        device_id=123,
+        inode=456,
+        byte_offset=1024,
+        content_fingerprint="b" * 64,
+        expected_checkpoint=None,
+    )
+
+    checkpoint = get_collector_checkpoint(
+        session,
+        "linux-auth:/var/log/auth.log",
+    )
+
+    assert checkpoint is not None
+    assert checkpoint.byte_offset == 1024
+    assert checkpoint.content_fingerprint == "b" * 64
+
+
+def test_save_collector_checkpoint_updates_existing_record(session):
+    source_id = "linux-auth:/var/log/auth.log"
+
+    initial = save_collector_checkpoint(
+        session,
+        source_id=source_id,
+        device_id=123,
+        inode=456,
+        byte_offset=1024,
+        content_fingerprint="c" * 64,
+        expected_checkpoint=None,
+    )
+
+    checkpoint = save_collector_checkpoint(
+        session,
+        source_id=source_id,
+        device_id=123,
+        inode=456,
+        byte_offset=2048,
+        content_fingerprint="d" * 64,
+        expected_checkpoint=checkpoint_snapshot(initial),
+    )
+
+    assert checkpoint.byte_offset == 2048
+    assert checkpoint.content_fingerprint == "d" * 64
+    assert session.query(CollectorCheckpoint).count() == 1
+
+
+def test_stale_file_checkpoint_snapshot_is_rejected(session):
+    source_id = "linux-auth:/var/log/auth.log"
+
+    initial = save_collector_checkpoint(
+        session,
+        source_id=source_id,
+        device_id=123,
+        inode=456,
+        byte_offset=1024,
+        content_fingerprint="e" * 64,
+        expected_checkpoint=None,
+    )
+    stale_snapshot = checkpoint_snapshot(initial)
+
+    save_collector_checkpoint(
+        session,
+        source_id=source_id,
+        device_id=123,
+        inode=456,
+        byte_offset=2048,
+        content_fingerprint="f" * 64,
+        expected_checkpoint=stale_snapshot,
+    )
+
+    with pytest.raises(CheckpointConflictError):
+        save_collector_checkpoint(
+            session,
+            source_id=source_id,
+            device_id=123,
+            inode=456,
+            byte_offset=1536,
+            content_fingerprint="e" * 64,
+            expected_checkpoint=stale_snapshot,
+        )
+
+    current = get_collector_checkpoint(session, source_id)
+    assert current.byte_offset == 2048
+    assert current.content_fingerprint == "f" * 64
+
+
+def test_stale_journal_checkpoint_snapshot_is_rejected(session):
+    source_id = "linux-systemd-journal:test-host"
+
+    initial = save_journal_checkpoint(
+        session,
+        source_id=source_id,
+        journal_cursor="cursor-1",
+        expected_checkpoint=None,
+    )
+    stale_snapshot = checkpoint_snapshot(initial)
+
+    save_journal_checkpoint(
+        session,
+        source_id=source_id,
+        journal_cursor="cursor-2",
+        expected_checkpoint=stale_snapshot,
+    )
+
+    with pytest.raises(CheckpointConflictError):
+        save_journal_checkpoint(
+            session,
+            source_id=source_id,
+            journal_cursor="stale-cursor",
+            expected_checkpoint=stale_snapshot,
+        )
+
+    current = get_collector_checkpoint(session, source_id)
+    assert current.journal_cursor == "cursor-2"
+
+
+def test_save_collector_checkpoint_rejects_negative_offset(session):
+    with pytest.raises(ValueError, match="byte_offset"):
+        save_collector_checkpoint(
+            session,
+            source_id="linux-auth:/var/log/auth.log",
+            device_id=123,
+            inode=456,
+            byte_offset=-1,
+            expected_checkpoint=None,
+        )
+
+
+def test_enrich_incident_updates_evidence_and_preserves_status(session):
+    from datetime import timedelta
+
+    now = datetime(2026, 11, 1, 10, 0, tzinfo=timezone.utc)
+
+    first = make_detection(
+        first_seen=now,
+        last_seen=now + timedelta(seconds=10),
+    )
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+        first_seen=now + timedelta(seconds=20),
+        last_seen=now + timedelta(seconds=30),
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    incident.first_seen = now
+    incident.last_seen = now + timedelta(seconds=30)
+
+    record = save_incident(session, incident)
+    record.status = "investigating"
+    session.commit()
+
+    third = make_detection(
+        rule_id="PHY-TEST-001",
+        severity=EventSeverity.CRITICAL,
+        event_ids=["event-003"],
+        first_seen=now - timedelta(seconds=20),
+        last_seen=now + timedelta(seconds=60),
+    )
+    save_detection(session, third)
+    session.commit()
+
+    enriched = enrich_incident(
+        session,
+        incident.incident_id,
+        [third.detection_id],
+    )
+
+    assert enriched.status == "investigating"
+    assert enriched.severity == "critical"
+    assert enriched.first_seen == now - timedelta(seconds=20)
+    assert enriched.last_seen == now + timedelta(seconds=60)
+
+    assert set(enriched.detection_ids) == {
+        first.detection_id,
+        second.detection_id,
+        third.detection_id,
+    }
+    assert set(enriched.rule_ids) == {
+        "PHY-TEST-001",
+        "PHY-TEST-002",
+    }
+    assert set(enriched.event_ids) == {
+        "event-001",
+        "event-002",
+        "event-003",
+    }
+
+    assert enriched.incident_id == incident.incident_id
+    assert enriched.title == incident.title
+    assert enriched.description == incident.description
+
+
+def test_enrich_incident_is_idempotent_for_existing_detection(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, incident)
+    session.commit()
+
+    enriched = enrich_incident(
+        session,
+        incident.incident_id,
+        [first.detection_id],
+    )
+
+    assert len(enriched.detection_links) == 2
+    assert len(enriched.detection_ids) == 2
+
+
+def test_resolved_incident_cannot_be_enriched(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    third = make_detection(event_ids=["event-003"])
+
+    for detection in (first, second, third):
+        save_detection(session, detection)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    record = save_incident(session, incident)
+    record.status = "resolved"
+    session.commit()
+
+    with pytest.raises(IncidentResolvedError):
+        enrich_incident(
+            session,
+            incident.incident_id,
+            [third.detection_id],
+        )
+
+    assert len(get_incident(
+        session,
+        incident.incident_id,
+    ).detection_links) == 2
+
+
+def test_enrichment_rejects_conflicting_source_host(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    third = make_detection(
+        source_host="different-workstation",
+        event_ids=["event-003"],
+    )
+
+    for detection in (first, second, third):
+        save_detection(session, detection)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, incident)
+    session.commit()
+
+    with pytest.raises(IncidentCorrelationMismatchError):
+        enrich_incident(
+            session,
+            incident.incident_id,
+            [third.detection_id],
+        )
+
+
+def test_enrichment_rejects_conflicting_source_ip(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    third = make_detection(
+        source_ip="198.51.100.20",
+        event_ids=["event-003"],
+    )
+
+    for detection in (first, second, third):
+        save_detection(session, detection)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, incident)
+    session.commit()
+
+    with pytest.raises(IncidentCorrelationMismatchError):
+        enrich_incident(
+            session,
+            incident.incident_id,
+            [third.detection_id],
+        )
+
+
+def test_enrichment_rejects_detection_assigned_to_another_incident(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    third = make_detection(
+        rule_id="PHY-TEST-003",
+        event_ids=["event-003"],
+    )
+    fourth = make_detection(
+        rule_id="PHY-TEST-004",
+        event_ids=["event-004"],
+    )
+
+    for detection in (first, second, third, fourth):
+        save_detection(session, detection)
+
+    original_incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, original_incident)
+
+    other_incident = make_incident([
+        third.detection_id,
+        fourth.detection_id,
+    ])
+    other_incident.rule_ids = [
+        third.rule_id,
+        fourth.rule_id,
+    ]
+    other_incident.event_ids = [
+        "event-003",
+        "event-004",
+    ]
+    save_incident(session, other_incident)
+    session.commit()
+
+    with pytest.raises(DetectionAlreadyAssignedError):
+        enrich_incident(
+            session,
+            original_incident.incident_id,
+            [third.detection_id],
+        )
+
+
+def test_enrichment_rolls_back_relationship_and_evidence_changes(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    third = make_detection(event_ids=["event-003"])
+
+    for detection in (first, second, third):
+        save_detection(session, detection)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, incident)
+    session.commit()
+
+    original_ids = set(incident.detection_ids)
+
+    enrich_incident(
+        session,
+        incident.incident_id,
+        [third.detection_id],
+    )
+
+    session.rollback()
+
+    retrieved = get_incident(
+        session,
+        incident.incident_id,
+    )
+
+    assert retrieved is not None
+    assert set(retrieved.detection_ids) == original_ids
+    assert len(retrieved.detection_links) == 2
+
+    link_count = session.scalar(
+        select(func.count())
+        .select_from(IncidentDetection)
+        .where(
+            IncidentDetection.incident_id == incident.incident_id
+        )
+    )
+    assert link_count == 2
+
+    from engine.database.models import IncidentAuditEvent
+
+    audit_events = session.scalars(
+        select(IncidentAuditEvent).where(
+            IncidentAuditEvent.incident_id == incident.incident_id
+        )
+    ).all()
+
+    assert len(audit_events) == 1
+    assert audit_events[0].event_type == "incident_created"
+
+
+def test_enrichment_fills_unknown_host_identity_fields(session):
+    first = make_detection(source_ip=None, username=None)
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+        source_ip=None,
+        username=None,
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    incident.source_ip = None
+    incident.username = None
+    save_incident(session, incident)
+    session.commit()
+
+    third = make_detection(
+        rule_id="PHY-TEST-003",
+        event_ids=["event-003"],
+        source_ip="192.168.1.10",
+        username="opeyemi",
+    )
+    save_detection(session, third)
+    session.commit()
+
+    enriched = enrich_incident(
+        session,
+        incident.incident_id,
+        [third.detection_id],
+    )
+
+    assert enriched.source_ip == "192.168.1.10"
+    assert enriched.username == "opeyemi"
+
+
+def test_enrichment_rejects_ip_conflict_after_identity_is_established(
+    session,
+):
+    first = make_detection(source_ip=None)
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+        source_ip=None,
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    incident.source_ip = None
+    save_incident(session, incident)
+    session.commit()
+
+    establishing = make_detection(
+        rule_id="PHY-TEST-003",
+        event_ids=["event-003"],
+        source_ip="192.168.1.10",
+    )
+    conflicting = make_detection(
+        rule_id="PHY-TEST-004",
+        event_ids=["event-004"],
+        source_ip="192.168.1.20",
+    )
+
+    save_detection(session, establishing)
+    save_detection(session, conflicting)
+    session.commit()
+
+    enrich_incident(
+        session,
+        incident.incident_id,
+        [establishing.detection_id],
+    )
+    session.commit()
+
+    with pytest.raises(IncidentCorrelationMismatchError):
+        enrich_incident(
+            session,
+            incident.incident_id,
+            [conflicting.detection_id],
+        )
+
+    persisted = get_incident(session, incident.incident_id)
+    assert persisted.source_ip == "192.168.1.10"
+    assert conflicting.detection_id not in persisted.detection_ids
+
+
+def test_enrichment_rejects_username_conflict_after_identity_is_established(
+    session,
+):
+    first = make_detection(username=None)
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+        username=None,
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    incident.username = None
+    save_incident(session, incident)
+    session.commit()
+
+    establishing = make_detection(
+        rule_id="PHY-TEST-003",
+        event_ids=["event-003"],
+        username="alice",
+    )
+    conflicting = make_detection(
+        rule_id="PHY-TEST-004",
+        event_ids=["event-004"],
+        username="bob",
+    )
+
+    save_detection(session, establishing)
+    save_detection(session, conflicting)
+    session.commit()
+
+    enrich_incident(
+        session,
+        incident.incident_id,
+        [establishing.detection_id],
+    )
+    session.commit()
+
+    with pytest.raises(IncidentCorrelationMismatchError):
+        enrich_incident(
+            session,
+            incident.incident_id,
+            [conflicting.detection_id],
+        )
+
+    persisted = get_incident(session, incident.incident_id)
+    assert persisted.username == "alice"
+    assert conflicting.detection_id not in persisted.detection_ids
+
+
+def make_collected_event(
+    *,
+    event_id="raw-event-001",
+    source_id="linux-auth:/var/log/auth.log",
+    source_record_id="device-inode:123:456",
+    raw_payload="Nov 25 sshd: Failed password\n",
+):
+    security_event = SecurityEvent(
+        event_id=event_id,
+        timestamp=datetime(2026, 11, 25, 12, 0, tzinfo=timezone.utc),
+        source_host="workstation-01",
+        source_type="linux_auth",
+        event_category="authentication",
+        event_action="login_failed",
+    )
+
+    return CollectedEvent.from_source(
+        security_event=security_event,
+        raw_payload=raw_payload,
+        raw_payload_format="syslog",
+        source_id=source_id,
+        source_record_id=source_record_id,
+    )
+
+
+def test_save_event_persists_raw_and_normalized_payload(session):
+    collected = make_collected_event()
+
+    record, created = save_event(session, collected)
+    session.commit()
+
+    retrieved = session.get(EventRecord, collected.security_event.event_id)
+
+    assert created is True
+    assert retrieved is not None
+    assert retrieved.source_id == collected.source_id
+    assert retrieved.source_record_id == collected.source_record_id
+    assert retrieved.raw_payload == collected.raw_payload
+    assert retrieved.raw_payload_format == "syslog"
+    assert retrieved.content_hash == collected.content_hash
+    assert retrieved.source_type == "linux_auth"
+    assert retrieved.normalized_payload["event_id"] == "raw-event-001"
+    assert retrieved.normalized_payload["event_action"] == "login_failed"
+    assert retrieved.schema_version == "1.0"
+
+
+def test_save_event_is_idempotent_for_same_source_record(session):
+    original = make_collected_event()
+    first_record, first_created = save_event(session, original)
+
+    retry = make_collected_event(
+        event_id="different-event-id",
+        raw_payload="Changed payload on retry\n",
+    )
+    second_record, second_created = save_event(session, retry)
+
+    assert first_created is True
+    assert second_created is False
+    assert second_record.event_id == first_record.event_id
+    assert second_record.raw_payload == original.raw_payload
+
+    count = session.scalar(
+        select(func.count()).select_from(EventRecord)
+    )
+    assert count == 1
+
+
+def test_save_event_rejects_event_id_reused_by_different_source_record(
+    session,
+):
+    original = make_collected_event()
+    save_event(session, original)
+
+    conflicting = make_collected_event(
+        source_record_id="device-inode:123:789",
+    )
+
+    with pytest.raises(DuplicateRecordError):
+        save_event(session, conflicting)
+
+    count = session.scalar(
+        select(func.count()).select_from(EventRecord)
+    )
+    assert count == 1
+
+def test_save_and_retrieve_detection_with_deterministic_id(session):
+    detection_id = "det-" + ("a" * 64)
+    detection = make_detection(detection_id=detection_id)
+
+    record = save_detection(session, detection)
+    session.commit()
+
+    retrieved = get_detection(session, detection_id)
+
+    assert record.detection_id == detection_id
+    assert retrieved is not None
+    assert retrieved.detection_id == detection_id
+    assert len(retrieved.detection_id) == 68
+
+    from engine.database.models import DetectionEvent
+
+    assert DetectionRecord.__table__.c.detection_id.type.length == 68
+    assert IncidentDetection.__table__.c.detection_id.type.length == 68
+    assert DetectionEvent.__table__.c.detection_id.type.length == 68
+
+
+def test_save_incident_records_creation_audit_event(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+
+    save_incident(session, incident)
+    session.flush()
+
+    from engine.database.models import IncidentAuditEvent
+
+    audit_events = session.scalars(
+        select(IncidentAuditEvent).where(
+            IncidentAuditEvent.incident_id == incident.incident_id
+        )
+    ).all()
+
+    assert len(audit_events) == 1
+    assert audit_events[0].event_type == "incident_created"
+    assert audit_events[0].actor_type == "system"
+    assert audit_events[0].details["severity"] == "high"
+    assert set(audit_events[0].details["detection_ids"]) == {
+        first.detection_id,
+        second.detection_id,
+    }
+
+
+def test_enrichment_records_detection_severity_and_identity_changes(session):
+    first = make_detection(source_ip=None, username=None)
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+        source_ip=None,
+        username=None,
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    incident.source_ip = None
+    incident.username = None
+
+    save_incident(session, incident)
+    session.commit()
+
+    third = make_detection(
+        rule_id="PHY-TEST-003",
+        severity=EventSeverity.CRITICAL,
+        event_ids=["event-003"],
+        source_ip="192.168.1.10",
+        username="opeyemi",
+    )
+    save_detection(session, third)
+    session.commit()
+
+    enrich_incident(
+        session,
+        incident.incident_id,
+        [third.detection_id],
+    )
+
+    from engine.database.models import IncidentAuditEvent
+
+    audit_events = session.scalars(
+        select(IncidentAuditEvent).where(
+            IncidentAuditEvent.incident_id == incident.incident_id
+        )
+    ).all()
+
+    events_by_type = {
+        item.event_type: item for item in audit_events
+    }
+
+    assert len(audit_events) == 4
+    assert set(events_by_type) == {
+        "incident_created",
+        "detection_added",
+        "severity_changed",
+        "identity_enriched",
+    }
+
+    assert events_by_type["detection_added"].details == {
+        "detection_ids": [third.detection_id],
+    }
+
+    assert events_by_type["severity_changed"].details == {
+        "previous_severity": "high",
+        "new_severity": "critical",
+    }
+
+    assert events_by_type["identity_enriched"].details == {
+        "changes": {
+            "source_ip": {
+                "previous": None,
+                "new": "192.168.1.10",
+            },
+            "username": {
+                "previous": None,
+                "new": "opeyemi",
+            },
+        }
+    }
+
+
+def test_repeated_enrichment_does_not_create_duplicate_audit_events(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+
+    save_incident(session, incident)
+    session.commit()
+
+    from engine.database.models import IncidentAuditEvent
+
+    enrich_incident(
+        session,
+        incident.incident_id,
+        [first.detection_id],
+    )
+
+    audit_count = session.scalar(
+        select(func.count()).select_from(IncidentAuditEvent).where(
+            IncidentAuditEvent.incident_id == incident.incident_id
+        )
+    )
+
+    assert audit_count == 1
+
+
+def test_list_incident_audit_events_returns_deterministic_chronological_order(session):
+    first = make_detection()
+    second = make_detection(
+        rule_id="PHY-TEST-002",
+        event_ids=["event-002"],
+    )
+    save_detection(session, first)
+    save_detection(session, second)
+
+    incident = make_incident([
+        first.detection_id,
+        second.detection_id,
+    ])
+    save_incident(session, incident)
+    session.flush()
+
+    timestamp = datetime(2020, 1, 1, tzinfo=timezone.utc)
+    later_timestamp = datetime(2020, 1, 2, tzinfo=timezone.utc)
+
+    first_tied = IncidentAuditEvent(
+        incident_id=incident.incident_id,
+        event_type="detection_added",
+        actor_type="system",
+        occurred_at=timestamp,
+        details={},
+    )
+    second_tied = IncidentAuditEvent(
+        incident_id=incident.incident_id,
+        event_type="severity_changed",
+        actor_type="system",
+        occurred_at=timestamp,
+        details={},
+    )
+    earlier = IncidentAuditEvent(
+        incident_id=incident.incident_id,
+        event_type="identity_enriched",
+        actor_type="system",
+        occurred_at=later_timestamp,
+        details={},
+    )
+
+    session.add_all([first_tied, second_tied, earlier])
+    session.flush()
+
+    events = list_incident_audit_events(
+        session,
+        incident.incident_id,
+    )
+
+    assert [event.id for event in events[:2]] == sorted([
+        first_tied.id,
+        second_tied.id,
+    ])
+    assert events[2].id == earlier.id
+    assert events[-1].event_type == "incident_created"
+
+
+def test_list_incident_audit_events_returns_empty_list_for_unknown_incident(session):
+    events = list_incident_audit_events(
+        session,
+        "incident-that-does-not-exist",
+    )
+
+    assert events == []

@@ -53,6 +53,8 @@ def correlate_detections(
             key=lambda detection: detection.first_seen,
         )
 
+        qualifying_groups = []
+
         for right, current in enumerate(ordered):
             window_start = current.last_seen - timedelta(
                 seconds=window_seconds
@@ -65,8 +67,6 @@ def correlate_detections(
                 and detection.last_seen <= current.last_seen
             ]
 
-            # Reject host-based candidate groups with conflicting
-            # known account or IP identities.
             if key[0] == "host":
                 usernames = {
                     detection.username
@@ -89,13 +89,67 @@ def correlate_detections(
             if len(distinct_rules) < 2:
                 continue
 
+            qualifying_groups.append({
+                detection.detection_id: detection
+                for detection in candidates
+            })
+
+        # Merge qualifying windows that share evidence, but never
+        # combine host groups with conflicting known identities.
+        merged_groups = []
+
+        for candidate_group in qualifying_groups:
+            merged = dict(candidate_group)
+            changed = True
+
+            while changed:
+                changed = False
+
+                for existing in merged_groups[:]:
+                    if not (merged.keys() & existing.keys()):
+                        continue
+
+                    combined = {**merged, **existing}
+
+                    if key[0] == "host":
+                        usernames = {
+                            detection.username
+                            for detection in combined.values()
+                            if detection.username is not None
+                        }
+                        source_ips = {
+                            detection.source_ip
+                            for detection in combined.values()
+                            if detection.source_ip is not None
+                        }
+
+                        if len(usernames) > 1 or len(source_ips) > 1:
+                            continue
+
+                    merged = combined
+                    merged_groups.remove(existing)
+                    changed = True
+
+            merged_groups.append(merged)
+
+        for merged_group in merged_groups:
+            candidates = sorted(
+                merged_group.values(),
+                key=lambda detection: (
+                    detection.first_seen,
+                    detection.detection_id,
+                ),
+            )
+
+            rule_ids = sorted({
+                detection.rule_id for detection in candidates
+            })
+
             event_ids = list(dict.fromkeys(
                 event_id
                 for detection in candidates
                 for event_id in detection.event_ids
             ))
-
-            rule_ids = sorted(distinct_rules)
 
             highest_severity = max(
                 (detection.severity for detection in candidates),
@@ -103,7 +157,7 @@ def correlate_detections(
             )
 
             source_host = (
-                current.source_host if key[0] == "host" else None
+                key[1] if key[0] == "host" else None
             )
 
             source_ip = next(
@@ -164,7 +218,76 @@ def correlate_detections(
                 )
             )
 
-            # One incident per correlation group per input batch.
-            break
-
     return incidents
+
+
+def detection_matches_incident(
+    detection: Detection,
+    *,
+    correlation_basis: str,
+    source_host: str | None,
+    source_ip: str | None,
+    username: str | None,
+    first_seen,
+    last_seen,
+    window_seconds: int = 600,
+) -> bool:
+    """
+    Determine whether a detection belongs to an existing incident.
+
+    Matching requires the same correlation identity and a timestamp
+    interval within the configured distance of existing incident evidence.
+    """
+
+    if window_seconds <= 0:
+        raise ValueError("Correlation window must be positive")
+
+    if detection.last_seen < detection.first_seen:
+        return False
+
+    if last_seen < first_seen:
+        return False
+
+    if correlation_basis == "source_host":
+        if not source_host or detection.source_host != source_host:
+            return False
+
+        if (
+            source_ip is not None
+            and detection.source_ip is not None
+            and detection.source_ip != source_ip
+        ):
+            return False
+
+        if (
+            username is not None
+            and detection.username is not None
+            and detection.username != username
+        ):
+            return False
+
+    elif correlation_basis == "source_ip_and_username":
+        if detection.source_host is not None:
+            return False
+
+        if (
+            not source_ip
+            or not username
+            or detection.source_ip != source_ip
+            or detection.username != username
+        ):
+            return False
+
+    else:
+        return False
+
+    window = timedelta(seconds=window_seconds)
+
+    if detection.first_seen > last_seen:
+        time_gap = detection.first_seen - last_seen
+    elif detection.last_seen < first_seen:
+        time_gap = first_seen - detection.last_seen
+    else:
+        time_gap = timedelta(0)
+
+    return time_gap <= window

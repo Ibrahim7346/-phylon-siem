@@ -36,3 +36,6 @@ coverage/
 # Operating system
 .DS_Store
 Thumbs.db
+
+# Local databases and backups
+/data/

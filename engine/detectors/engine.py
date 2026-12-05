@@ -1,3 +1,5 @@
+import hashlib
+import json
 from collections.abc import Callable
 
 from engine.models.detection import Detection
@@ -50,6 +52,18 @@ class DetectionEngine:
             tuple(sorted(detection.event_ids)),
         )
 
+    @staticmethod
+    def _deterministic_detection_id(fingerprint: tuple) -> str:
+        """Generate a stable detection ID from its fingerprint."""
+
+        serialized = json.dumps(
+            fingerprint,
+            separators=(",", ":"),
+        ).encode("utf-8")
+
+        digest = hashlib.sha256(serialized).hexdigest()
+        return f"det-{digest}"
+
     def process(
         self,
         events: list[SecurityEvent],
@@ -68,6 +82,17 @@ class DetectionEngine:
                     continue
 
                 self._seen_detections.add(fingerprint)
-                results.append(detection)
+
+                results.append(
+                    detection.model_copy(
+                        update={
+                            "detection_id": (
+                                self._deterministic_detection_id(
+                                    fingerprint
+                                )
+                            )
+                        }
+                    )
+                )
 
         return results
