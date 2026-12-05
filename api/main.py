@@ -5,7 +5,7 @@ from typing import Literal
 
 from fastapi import Depends, FastAPI, HTTPException, Query, Request
 from fastapi.security import HTTPAuthorizationCredentials, HTTPBearer
-from sqlalchemy import select
+from sqlalchemy import or_, select
 from sqlalchemy.orm import Session
 
 from engine.database.config import SessionLocal, create_tables
@@ -22,7 +22,12 @@ from engine.auth.service import (
     validate_session,
 )
 from engine.auth.tokens import hash_session_token
-from engine.database.models import AnalystSession, AnalystUser, SecurityAuditEvent
+from engine.database.models import (
+    AnalystSession,
+    AnalystUser,
+    EventRecord,
+    SecurityAuditEvent,
+)
 from engine.database.repository import (
     get_incident,
     list_detections,
@@ -31,6 +36,7 @@ from engine.database.repository import (
 )
 from engine.detectors.brute_force import detect_brute_force
 from engine.detectors.engine import DetectionEngine
+from engine.models.collected_event import CollectedEvent
 from engine.models.event import EventSeverity
 from engine.pipeline.processor import EventProcessor
 
@@ -48,6 +54,8 @@ from api.schemas import (
     AnalystUpdateRequest,
     DetectionResponse,
     EventBatchRequest,
+    EventRecordDetailResponse,
+    EventRecordResponse,
     HealthResponse,
     IncidentAuditEventResponse,
     IncidentResponse,
@@ -527,8 +535,19 @@ def create_app(
         request: Request,
     ):
         try:
-            result = request.app.state.processor.process(
-                payload.events,
+            collected_events = [
+                CollectedEvent.from_source(
+                    security_event=event,
+                    raw_payload=event.model_dump_json(),
+                    raw_payload_format="json",
+                    source_id="phylon-api:v1",
+                    source_record_id=event.event_id,
+                )
+                for event in payload.events
+            ]
+
+            result = request.app.state.processor.process_collected(
+                collected_events,
             )
 
             return ProcessingResponse(
@@ -544,6 +563,86 @@ def create_app(
                 status_code=500,
                 detail="Event processing failed.",
             )
+
+    @app.get(
+        "/api/v1/events",
+        response_model=list[EventRecordResponse],
+        tags=["Events"],
+    )
+    def get_events(
+        limit: int = Query(default=50, ge=1, le=200),
+        offset: int = Query(default=0, ge=0),
+        search: str | None = Query(default=None, max_length=255),
+        source_type: str | None = Query(default=None, max_length=100),
+        analyst=Depends(require_roles("admin", "analyst", "read_only")),
+        session: Session = Depends(get_session),
+    ):
+        statement = select(EventRecord)
+
+        if search and search.strip():
+            term = f"%{search.strip()}%"
+            statement = statement.where(
+                or_(
+                    EventRecord.event_id.ilike(term),
+                    EventRecord.source_id.ilike(term),
+                    EventRecord.source_record_id.ilike(term),
+                    EventRecord.source_type.ilike(term),
+                    *[
+                        EventRecord.normalized_payload[field]
+                        .as_string()
+                        .ilike(term)
+                        for field in (
+                            "source_host",
+                            "event_category",
+                            "event_action",
+                            "username",
+                            "source_ip",
+                        )
+                    ],
+                )
+            )
+
+        if source_type and source_type.strip():
+            statement = statement.where(
+                EventRecord.source_type == source_type.strip()
+            )
+
+        statement = (
+            statement
+            .order_by(
+                EventRecord.event_timestamp.desc(),
+                EventRecord.event_id.desc(),
+            )
+            .limit(limit)
+            .offset(offset)
+        )
+
+        records = session.scalars(statement).all()
+
+        return [
+            EventRecordResponse.model_validate(record)
+            for record in records
+        ]
+
+    @app.get(
+        "/api/v1/events/{event_id}",
+        response_model=EventRecordDetailResponse,
+        tags=["Events"],
+    )
+    def get_event_detail(
+        event_id: str,
+        analyst=Depends(require_roles("admin", "analyst", "read_only")),
+        session: Session = Depends(get_session),
+    ):
+        record = session.get(EventRecord, event_id)
+
+        if record is None:
+            raise HTTPException(
+                status_code=404,
+                detail="Event not found.",
+            )
+
+        return EventRecordDetailResponse.model_validate(record)
 
     @app.get(
         "/api/v1/detections",

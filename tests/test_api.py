@@ -6,7 +6,7 @@ from sqlalchemy.orm import sessionmaker
 from sqlalchemy.pool import StaticPool
 
 from engine.database.base import Base
-from engine.database.models import SecurityAuditEvent
+from engine.database.models import EventRecord, SecurityAuditEvent
 from engine.detectors.brute_force import detect_brute_force
 from engine.detectors.engine import DetectionEngine
 from engine.pipeline.processor import EventProcessor
@@ -110,6 +110,40 @@ def test_health_check(client):
     assert response.json() == {"status": "ok"}
 
 
+def test_api_ingestion_persists_event_evidence(client, session_factory):
+    events = make_failed_attempts()
+
+    response = client.post(
+        "/api/v1/events",
+        json={"events": [
+            event.model_dump(mode="json")
+            for event in events
+        ]},
+    )
+
+    assert response.status_code == 200
+
+    with session_factory() as session:
+        records = session.scalars(
+            select(EventRecord).order_by(EventRecord.event_id)
+        ).all()
+
+    assert len(records) == len(events)
+
+    records_by_id = {record.event_id: record for record in records}
+
+    for event in events:
+        record = records_by_id[event.event_id]
+
+        assert record.source_id == "phylon-api:v1"
+        assert record.source_record_id == event.event_id
+        assert record.source_type == event.source_type
+        assert record.raw_payload_format == "json"
+        assert event.event_id in record.raw_payload
+        assert record.normalized_payload["event_id"] == event.event_id
+        assert len(record.content_hash) == 64
+
+
 def test_event_batch_rejects_empty_events(client):
     response = client.post(
         "/api/v1/events",
@@ -181,6 +215,200 @@ def test_duplicate_batch_does_not_create_duplicate_detection(client):
 
     assert second.status_code == 200
     assert second.json()["detection_count"] == 0
+
+
+def test_list_events_requires_authentication(client):
+    response = client.get("/api/v1/events")
+
+    assert response.status_code == 401
+
+
+def test_list_events_returns_persisted_records(client, analyst_headers):
+    events = make_failed_attempts()
+    payload = [
+        event.model_dump(mode="json")
+        for event in events
+    ]
+
+    ingestion = client.post(
+        "/api/v1/events",
+        json={"events": payload},
+    )
+    assert ingestion.status_code == 200
+
+    response = client.get(
+        "/api/v1/events",
+        headers=analyst_headers,
+    )
+
+    assert response.status_code == 200
+    records = response.json()
+    assert len(records) == len(events)
+
+    timestamps = [record["event_timestamp"] for record in records]
+    assert timestamps == sorted(timestamps, reverse=True)
+
+    for record in records:
+        assert record["source_id"] == "phylon-api:v1"
+        assert record["raw_payload_format"] == "json"
+        assert len(record["content_hash"]) == 64
+        assert "raw_payload" not in record
+
+    page = client.get(
+        "/api/v1/events",
+        params={"limit": 1, "offset": 1},
+        headers=analyst_headers,
+    )
+    assert page.status_code == 200
+    assert len(page.json()) == 1
+    assert page.json()[0]["event_id"] != records[0]["event_id"]
+
+
+
+def test_list_events_supports_search_and_source_type_filters(
+    client, analyst_headers
+):
+    events = make_failed_attempts()
+    payload = [
+        event.model_dump(mode="json")
+        for event in events
+    ]
+
+    ingestion = client.post(
+        "/api/v1/events",
+        json={"events": payload},
+    )
+    assert ingestion.status_code == 200
+
+    all_response = client.get(
+        "/api/v1/events",
+        headers=analyst_headers,
+    )
+    assert all_response.status_code == 200
+    records = all_response.json()
+    assert records
+
+    target = records[0]
+
+    searchable_fields = (
+        "source_host",
+        "event_category",
+        "event_action",
+        "username",
+        "source_ip",
+    )
+
+    for field in searchable_fields:
+        value = target["normalized_payload"].get(field)
+        if value is None:
+            continue
+
+        field_response = client.get(
+            "/api/v1/events",
+            params={"search": str(value)},
+            headers=analyst_headers,
+        )
+
+        assert field_response.status_code == 200
+        assert any(
+            record["event_id"] == target["event_id"]
+            for record in field_response.json()
+        ), f"Search failed for normalized field: {field}"
+
+    filtered = client.get(
+        "/api/v1/events",
+        params={
+            "search": target["event_id"],
+            "source_type": target["source_type"],
+        },
+        headers=analyst_headers,
+    )
+
+    assert filtered.status_code == 200
+    results = filtered.json()
+    assert len(results) == 1
+    assert results[0]["event_id"] == target["event_id"]
+
+    by_source_type = client.get(
+        "/api/v1/events",
+        params={"source_type": target["source_type"]},
+        headers=analyst_headers,
+    )
+
+    assert by_source_type.status_code == 200
+    assert by_source_type.json()
+    assert all(
+        record["source_type"] == target["source_type"]
+        for record in by_source_type.json()
+    )
+
+    no_match = client.get(
+        "/api/v1/events",
+        params={"search": "definitely-not-a-real-event"},
+        headers=analyst_headers,
+    )
+
+    assert no_match.status_code == 200
+    assert no_match.json() == []
+
+
+def test_get_event_detail_returns_raw_evidence(client, analyst_headers):
+    events = make_failed_attempts()
+    payload = [
+        event.model_dump(mode="json")
+        for event in events
+    ]
+
+    ingestion = client.post(
+        "/api/v1/events",
+        json={"events": payload},
+    )
+    assert ingestion.status_code == 200
+
+    event_id = events[0].event_id
+    response = client.get(
+        f"/api/v1/events/{event_id}",
+        headers=analyst_headers,
+    )
+
+    assert response.status_code == 200
+    record = response.json()
+    assert record["event_id"] == event_id
+    assert event_id in record["raw_payload"]
+    assert record["normalized_payload"]["event_id"] == event_id
+    assert len(record["content_hash"]) == 64
+
+
+def test_get_event_detail_requires_authentication(client):
+    events = make_failed_attempts()
+    payload = [
+        event.model_dump(mode="json")
+        for event in events
+    ]
+
+    ingestion = client.post(
+        "/api/v1/events",
+        json={"events": payload},
+    )
+    assert ingestion.status_code == 200
+
+    response = client.get(
+        f"/api/v1/events/{events[0].event_id}",
+    )
+
+    assert response.status_code == 401
+
+
+def test_get_event_detail_returns_404_for_unknown_event(
+    client,
+    analyst_headers,
+):
+    response = client.get(
+        "/api/v1/events/nonexistent-event",
+        headers=analyst_headers,
+    )
+
+    assert response.status_code == 404
 
 
 def test_list_detections(client, analyst_headers):

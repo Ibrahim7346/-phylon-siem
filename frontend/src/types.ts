@@ -75,3 +75,20 @@ export interface IncidentAuditEvent {
   occurred_at: string
   details: Record<string, unknown>
 }
+
+export interface EventRecord {
+  event_id: string
+  source_id: string
+  source_record_id: string
+  source_type: string
+  event_timestamp: string
+  received_at: string
+  raw_payload_format: string
+  normalized_payload: Record<string, unknown>
+  content_hash: string
+  schema_version: string
+}
+
+export interface EventRecordDetail extends EventRecord {
+  raw_payload: string
+}

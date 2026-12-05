@@ -1,7 +1,7 @@
-import { useCallback, useEffect, useState } from 'react'
+import { useCallback, useEffect, useRef, useState } from 'react'
 import type { FormEvent } from 'react'
-import { getCurrentAnalyst, getStoredToken, login, logout, getDetections, getIncidents, getIncidentTimeline } from './api'
-import type { Analyst, Detection, Incident, IncidentAuditEvent } from './types'
+import { getCurrentAnalyst, getStoredToken, login, logout, getDetections, getIncidents, getIncidentTimeline, getEvents, getEventDetail } from './api'
+import type { Analyst, Detection, Incident, IncidentAuditEvent, EventRecord, EventRecordDetail } from './types'
 import './App.css'
 
 function SeverityBadge({ severity }: { severity: string }) {
@@ -11,6 +11,18 @@ function SeverityBadge({ severity }: { severity: string }) {
 function formatDate(value: string) {
   return new Date(value).toLocaleString()
 }
+
+function eventField(event: EventRecord, ...keys: string[]): string {
+  for (const key of keys) {
+    const value = event.normalized_payload[key]
+    if (typeof value === 'string' || typeof value === 'number') {
+      return String(value)
+    }
+  }
+  return '—'
+}
+
+const EVENT_PAGE_SIZE = 50
 
 function App() {
   const [analyst, setAnalyst] = useState<Analyst | null>(null)
@@ -22,6 +34,16 @@ function App() {
 
   const [detections, setDetections] = useState<Detection[]>([])
   const [incidents, setIncidents] = useState<Incident[]>([])
+  const [events, setEvents] = useState<EventRecord[]>([])
+  const [selectedEvent, setSelectedEvent] = useState<EventRecordDetail | null>(null)
+  const [eventDetailLoading, setEventDetailLoading] = useState(false)
+  const eventRequestId = useRef(0)
+  const [eventError, setEventError] = useState('')
+  const [eventSearch, setEventSearch] = useState('')
+  const [eventPage, setEventPage] = useState(0)
+  const [eventHasMore, setEventHasMore] = useState(false)
+  const [eventListLoading, setEventListLoading] = useState(false)
+  const [eventListError, setEventListError] = useState('')
   const [dataLoading, setDataLoading] = useState(false)
   const [dataError, setDataError] = useState('')
   const [activeView, setActiveView] = useState('overview')
@@ -102,6 +124,37 @@ function App() {
     setSelectedDetection(null)
   }
 
+  async function handleSelectEvent(event: EventRecord) {
+    const requestId = ++eventRequestId.current
+    setSelectedEvent(null)
+    setEventError('')
+    setEventDetailLoading(true)
+
+    try {
+      const detail = await getEventDetail(event.event_id)
+      if (requestId === eventRequestId.current) {
+        setSelectedEvent(detail)
+      }
+    } catch (err) {
+      if (requestId === eventRequestId.current) {
+        setEventError(
+          err instanceof Error ? err.message : 'Unable to load event evidence.',
+        )
+      }
+    } finally {
+      if (requestId === eventRequestId.current) {
+        setEventDetailLoading(false)
+      }
+    }
+  }
+
+  function handleCloseEvent() {
+    eventRequestId.current += 1
+    setSelectedEvent(null)
+    setEventDetailLoading(false)
+    setEventError('')
+  }
+
   useEffect(() => {
     if (!getStoredToken()) {
       setLoading(false)
@@ -117,6 +170,44 @@ function App() {
   useEffect(() => {
     if (analyst) loadDashboard()
   }, [analyst, loadDashboard])
+
+  useEffect(() => {
+    if (!analyst) return
+
+    let cancelled = false
+    const timer = window.setTimeout(async () => {
+      setEventListLoading(true)
+      setEventListError('')
+
+      try {
+        const records = await getEvents({
+          limit: EVENT_PAGE_SIZE + 1,
+          offset: eventPage * EVENT_PAGE_SIZE,
+          search: eventSearch,
+        })
+
+        if (!cancelled) {
+          setEvents(records.slice(0, EVENT_PAGE_SIZE))
+          setEventHasMore(records.length > EVENT_PAGE_SIZE)
+        }
+      } catch (err) {
+        if (!cancelled) {
+          setEventListError(
+            err instanceof Error ? err.message : 'Unable to load event records.',
+          )
+          setEvents([])
+          setEventHasMore(false)
+        }
+      } finally {
+        if (!cancelled) setEventListLoading(false)
+      }
+    }, 300)
+
+    return () => {
+      cancelled = true
+      window.clearTimeout(timer)
+    }
+  }, [analyst, eventPage, eventSearch])
 
   async function handleLogin(event: FormEvent<HTMLFormElement>) {
     event.preventDefault()
@@ -143,6 +234,11 @@ function App() {
     setAnalyst(null)
     setDetections([])
     setIncidents([])
+    setEvents([])
+    setEventPage(0)
+    setEventHasMore(false)
+    setEventListError('')
+    handleCloseEvent()
     setPassword('')
   }
 
@@ -207,6 +303,7 @@ function App() {
         <button className={activeView === 'overview' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('overview')}>◫ <span>Overview</span></button>
         <button className={activeView === 'detections' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('detections')}>⌁ <span>Detections</span><b>{detections.length}</b></button>
         <button className={activeView === 'incidents' ? 'nav-item active' : 'nav-item'} onClick={() => setActiveView('incidents')}>◎ <span>Incidents</span><b>{incidents.length}</b></button>
+        <button className={activeView === 'events' ? 'nav-item active' : 'nav-item'} onClick={() => { setActiveView('events'); handleCloseEvent() }}>▤ <span>Events</span><b>{events.length}</b></button>
         <div className="sidebar-bottom">
           <span className="connection-dot" /> API CONNECTED
         </div>
@@ -225,7 +322,7 @@ function App() {
           <div className="page-heading">
             <div>
               <p className="eyebrow">THREAT MONITORING</p>
-              <h1>{activeView === 'overview' ? 'Security overview' : activeView === 'detections' ? 'Security detections' : 'Incident management'}</h1>
+              <h1>{activeView === 'overview' ? 'Security overview' : activeView === 'detections' ? 'Security detections' : activeView === 'events' ? 'Event records' : 'Incident management'}</h1>
               <p className="muted">Live records retrieved from PHYLON SENTINEL.</p>
             </div>
             <button className="refresh-button" onClick={loadDashboard} disabled={dataLoading}>
@@ -445,6 +542,140 @@ function App() {
                   <pre>{JSON.stringify(selectedDetection.attributes, null, 2)}</pre>
                 </div>
               </section>
+            </section>
+          )}
+
+
+          {activeView === 'events' && (
+            <section className="investigation-view">
+              {eventDetailLoading ? (
+                <section className="data-panel">
+                  <p className="timeline-message">Loading event evidence...</p>
+                </section>
+              ) : selectedEvent ? (
+                <>
+                  <div className="investigation-header">
+                    <button className="back-button" onClick={handleCloseEvent}>
+                      ← Back to events
+                    </button>
+                    <span className="record-count">EVENT EVIDENCE</span>
+                  </div>
+
+                  <section className="data-panel investigation-panel">
+                    <div className="table-heading">
+                      <div>
+                        <p className="eyebrow">SOURCE EVENT RECORD</p>
+                        <h2>Event details</h2>
+                        <p className="mono">{selectedEvent.event_id}</p>
+                      </div>
+                      <span className="record-count">{selectedEvent.source_type}</span>
+                    </div>
+
+                    <div className="incident-detail-grid">
+                      <article className="detail-card"><span>EVENT TIMESTAMP</span><strong>{formatDate(selectedEvent.event_timestamp)}</strong></article>
+                      <article className="detail-card"><span>RECEIVED AT</span><strong>{formatDate(selectedEvent.received_at)}</strong></article>
+                      <article className="detail-card"><span>SOURCE TYPE</span><strong>{selectedEvent.source_type}</strong></article>
+                      <article className="detail-card"><span>SOURCE ID</span><strong className="mono">{selectedEvent.source_id}</strong></article>
+                      <article className="detail-card"><span>SOURCE RECORD ID</span><strong className="mono">{selectedEvent.source_record_id}</strong></article>
+                      <article className="detail-card"><span>PAYLOAD FORMAT</span><strong>{selectedEvent.raw_payload_format}</strong></article>
+                      <article className="detail-card"><span>SCHEMA VERSION</span><strong>{selectedEvent.schema_version}</strong></article>
+                      <article className="detail-card"><span>CONTENT HASH</span><strong className="mono hash-value">{selectedEvent.content_hash}</strong></article>
+                    </div>
+
+                    <div className="investigation-section">
+                      <h3>Normalized event</h3>
+                      <pre>{JSON.stringify(selectedEvent.normalized_payload, null, 2)}</pre>
+                    </div>
+
+                    <div className="investigation-section">
+                      <h3>Original raw payload</h3>
+                      <pre>{selectedEvent.raw_payload}</pre>
+                    </div>
+                  </section>
+                </>
+              ) : (
+                <section className="data-panel">
+                  <div className="table-heading">
+                    <div><h2>Event records</h2><p>Persisted source evidence · Select a record to inspect its payload</p></div>
+                    <span className="record-count">{events.length} loaded</span>
+                  </div>
+
+                  <div className="detection-filters">
+                    <input
+                      type="search"
+                      placeholder="Search event ID, source, host, category or action..."
+                      value={eventSearch}
+                      onChange={(event) => {
+                        setEventSearch(event.target.value)
+                        setEventPage(0)
+                      }}
+                      aria-label="Search event records"
+                    />
+                    <button className="back-button" onClick={() => {
+                      setEventSearch('')
+                      setEventPage(0)
+                    }}>
+                      Clear search
+                    </button>
+                  </div>
+
+                  {eventListLoading && <p className="timeline-message">Loading event records...</p>}
+                  {eventListError && <div className="data-error" role="alert">{eventListError}</div>}
+                  {eventError && <div className="data-error" role="alert">{eventError}</div>}
+
+                  <div className="table-scroll">
+                    <table>
+                      <thead>
+                        <tr><th>EVENT ID</th><th>SOURCE TYPE</th><th>HOST</th><th>CATEGORY</th><th>ACTION</th><th>TIMESTAMP</th></tr>
+                      </thead>
+                      <tbody>
+                        {events.map((item) => (
+                          <tr key={item.event_id}>
+                            <td>
+                              <button className="incident-link" onClick={() => handleSelectEvent(item)}>
+                                {item.event_id.slice(0, 16)}
+                              </button>
+                              <small className="mono">{item.content_hash.slice(0, 12)}</small>
+                            </td>
+                            <td>{item.source_type}</td>
+                            <td>{eventField(item, 'host', 'hostname', 'source_host')}</td>
+                            <td>{eventField(item, 'event_category', 'category')}</td>
+                            <td>{eventField(item, 'event_action', 'action')}</td>
+                            <td>{formatDate(item.event_timestamp)}</td>
+                          </tr>
+                        ))}
+                        {!events.length && !eventListLoading && (
+                          <tr><td colSpan={6} className="empty-state">
+                            {eventListError ? 'Unable to retrieve event records.' : 'No event records found.'}
+                          </td></tr>
+                        )}
+                      </tbody>
+                    </table>
+                  </div>
+
+                  <div className="pagination-controls">
+                    <span className="record-count">
+                      Page {eventPage + 1} · {events.length} records shown
+                    </span>
+                    <div>
+                      <button
+                        className="back-button"
+                        disabled={eventPage === 0 || eventListLoading}
+                        onClick={() => setEventPage((page) => Math.max(0, page - 1))}
+                      >
+                        ← Previous
+                      </button>
+                      <button
+                        className="back-button"
+                        disabled={!eventHasMore || eventListLoading}
+                        onClick={() => setEventPage((page) => page + 1)}
+                      >
+                        Next →
+                      </button>
+                    </div>
+                  </div>
+                </section>
+              )}
             </section>
           )}
 

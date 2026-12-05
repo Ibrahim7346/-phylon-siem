@@ -17,6 +17,29 @@ class EventBatchRequest(BaseModel):
     )
 
 
+class EventRecordResponse(BaseModel):
+    """Public API representation of a stored security event."""
+
+    model_config = ConfigDict(from_attributes=True)
+
+    event_id: str
+    source_id: str
+    source_record_id: str
+    source_type: str
+    event_timestamp: datetime
+    received_at: datetime
+    raw_payload_format: str
+    normalized_payload: dict[str, Any]
+    content_hash: str
+    schema_version: str
+
+
+class EventRecordDetailResponse(EventRecordResponse):
+    """Stored event including its original collected payload."""
+
+    raw_payload: str
+
+
 class HealthResponse(BaseModel):
     status: str
 

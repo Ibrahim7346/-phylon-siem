@@ -3,6 +3,8 @@ import type {
   AnalystTokenResponse,
   Detection,
   EventSeverity,
+  EventRecord,
+  EventRecordDetail,
   Incident,
   IncidentAuditEvent,
   IncidentStatus,
@@ -133,6 +135,31 @@ export function getIncidentTimeline(
 ): Promise<IncidentAuditEvent[]> {
   return request<IncidentAuditEvent[]>(
     `/incidents/${encodeURIComponent(incidentId)}/timeline`,
+  )
+}
+
+export function getEvents(filters: {
+  limit?: number
+  offset?: number
+  search?: string
+  source_type?: string
+} = {}): Promise<EventRecord[]> {
+  const params = new URLSearchParams()
+
+  if (filters.limit !== undefined) params.set('limit', String(filters.limit))
+  if (filters.offset !== undefined) params.set('offset', String(filters.offset))
+  if (filters.search?.trim()) params.set('search', filters.search.trim())
+  if (filters.source_type?.trim()) {
+    params.set('source_type', filters.source_type.trim())
+  }
+
+  const query = params.toString()
+  return request<EventRecord[]>(`/events${query ? `?${query}` : ''}`)
+}
+
+export function getEventDetail(eventId: string): Promise<EventRecordDetail> {
+  return request<EventRecordDetail>(
+    `/events/${encodeURIComponent(eventId)}`,
   )
 }
 
