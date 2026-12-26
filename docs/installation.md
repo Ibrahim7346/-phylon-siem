@@ -23,8 +23,8 @@ git --version
 ## 2. Get the source
 
 ```bash
-git clone https://github.com/Ibrahim7346/-phylon-siem.git
-cd -phylon-siem
+git clone https://github.com/Ibrahim7346/-phylon-siem.git phylon-siem
+cd phylon-siem
 ```
 
 If the repository has been renamed on GitHub, use the new clone URL shown on its GitHub page. The directory name created by `git clone` may differ; run the remaining commands from the repository root.
