@@ -1,12 +1,25 @@
 # PHYLON SIEM
 
-**PHYLON SIEM** is the first security-monitoring component in the PHYLON platform roadmap: a locally deployable security event processing and detection system built to collect, normalize, preserve, correlate, and investigate security telemetry.
+**An independent, locally deployable security event processing and detection platform.**
 
-The project is being developed as an independent SIEM core using Python, FastAPI, Pydantic, SQLAlchemy, and SQLite. Its current focus is reliable event processing, evidence preservation, access control, and a clear foundation for future integrations.
+PHYLON SIEM is the first security-monitoring component in the PHYLON platform roadmap. It is being developed as an independent SIEM core to collect, normalize, preserve, correlate, and investigate security telemetry.
 
-> **Project status:** Early-stage public development release. PHYLON is not yet a production-hardened or continuously monitored SOC deployment. Review the scope and limitations below before using it with operational systems.
+Built with Python, FastAPI, Pydantic, SQLAlchemy, SQLite, React, and TypeScript, the project focuses on dependable event processing, evidence handling, access control, and a foundation for future integrations.
 
-## What it currently does
+> **Project status:** Early-stage public development. PHYLON is not yet a production-hardened or continuously monitored SOC deployment. The implemented capabilities and limitations are documented below; planned roadmap items should not be mistaken for released functionality.
+
+## Explore the project
+
+| Resource | What you'll find |
+|---|---|
+| [Architecture](docs/architecture.md) | Components, boundaries, and design decisions |
+| [Data flow](docs/data-flow.md) | How telemetry moves through ingestion and processing |
+| [Threat model](docs/threat-model.md) | Trust boundaries, threats, controls, and known limitations |
+| [Linux telemetry](docs/linux-telemetry.md) | Supported Linux telemetry and collector behaviour |
+| [Security policy](SECURITY.md) | How to report a suspected vulnerability responsibly |
+| [Contributing](CONTRIBUTING.md) | Development expectations and validation guidance |
+
+## Current capabilities
 
 - Accepts security-event batches through a REST API.
 - Collects and normalizes supported Linux authentication, sudo/PAM, and systemd journal activity.
@@ -82,9 +95,9 @@ PHYLON includes several defensive controls in the current implementation:
 
 These controls reduce specific risks but do not establish resistance to a privileged host compromise. In particular, a payload hash stored in the same database is not an independent tamper-proof anchor.
 
-## Current scope and limitations
+## Scope and known limitations
 
-PHYLON is an early-stage, locally deployed SIEM core. The following limitations are important:
+The following limitations are important when evaluating or testing PHYLON:
 
 - Collector-driven ingestion is invoked explicitly through `IngestionService.run_once()`; a built-in scheduler or continuous background worker is not yet implemented.
 - Detection and correlation capabilities are limited to the rules and correlation logic currently registered.
@@ -115,10 +128,10 @@ AI-assisted analysis and external assistant connectivity are planned, but are **
 - `engine/` — event processing, detection, correlation, collectors, and persistence
 - `frontend/` — analyst-facing web interface
 - `scripts/` — ingestion and database utility scripts
-- `docs/` — architecture, data-flow, and threat-model documentation
+- `docs/` — architecture, data-flow, telemetry, and threat-model documentation
 - `tests/` — automated test suite
 
-## Running the tests
+## Run the tests
 
 Create and activate the project's Python virtual environment, install the dependencies from `requirements.txt`, then run:
 
@@ -128,18 +141,7 @@ Create and activate the project's Python virtual environment, install the depend
 
 For frontend checks, run the package scripts from the `frontend/` directory using the package manager and lockfile committed with the project.
 
-## Documentation
-
-- [System architecture](docs/architecture.md)
-- [Data flow](docs/data-flow.md)
-- [Threat model](docs/threat-model.md)
-- [Linux telemetry and collectors](docs/)
-- [Windows JSONL ingestion](scripts/ingest_windows.py)
-- [Wazuh alert ingestion](scripts/ingest_wazuh.py)
-- [Database backup utility](scripts/backup_database.py)
-- [Database restore utility](scripts/restore_database.py)
-
-## Roadmap
+## PHYLON platform roadmap
 
 PHYLON is planned as a broader security platform, developed in this order:
 
@@ -148,7 +150,7 @@ PHYLON is planned as a broader security platform, developed in this order:
 3. **Watch** — monitoring and controlled security-research workflows.
 4. **Mind** — longer-term collective AI research and analysis capabilities.
 
-This repository contains the PHYLON SIEM foundation; the roadmap does not imply that later components are already implemented.
+This repository contains the PHYLON SIEM foundation. The roadmap does not imply that later components are already implemented.
 
 ## License
 
