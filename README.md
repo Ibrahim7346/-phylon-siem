@@ -3,6 +3,13 @@
 PHYLON SIEM is a locally deployed security event processing and detection
 platform built with Python, FastAPI, Pydantic, SQLAlchemy, and SQLite.
 
+## Dashboard Preview
+
+![PHYLON SIEM Security Operations Dashboard](docs/screenshots/dashboard.png)
+
+*PHYLON SENTINEL — Security overview showing system health, incident
+monitoring, and security detections.*
+
 ## Current Capabilities
 
 - REST API for submitting event batches and retrieving detections and incidents.
