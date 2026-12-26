@@ -1,7 +1,7 @@
 import hashlib
 from typing import Literal
 
-from pydantic import BaseModel, ConfigDict, Field, field_validator
+from pydantic import BaseModel, ConfigDict, Field, field_validator, model_validator
 
 from engine.models.event import SecurityEvent
 
@@ -23,6 +23,19 @@ class CollectedEvent(BaseModel):
     source_id: str = Field(min_length=1, max_length=255)
     source_record_id: str = Field(min_length=1, max_length=4096)
     content_hash: str = Field(pattern=r"^[a-f0-9]{64}$")
+
+    @model_validator(mode="after")
+    def verify_content_hash(self):
+        expected_hash = hashlib.sha256(
+            self.raw_payload.encode("utf-8")
+        ).hexdigest()
+
+        if self.content_hash != expected_hash:
+            raise ValueError(
+                "content_hash does not match the raw_payload"
+            )
+
+        return self
 
     @field_validator("raw_payload")
     @classmethod

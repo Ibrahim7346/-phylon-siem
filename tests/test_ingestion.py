@@ -7,6 +7,7 @@ from sqlalchemy.pool import StaticPool
 
 from engine.collectors.linux_auth import LinuxAuthLogCollector
 from engine.database.base import Base
+from engine.database.repository import EventIntegrityError
 from engine.database.models import (
     CollectorCheckpoint,
     DetectionEvent,
@@ -235,6 +236,51 @@ def test_failed_processing_does_not_advance_checkpoint(
 
     assert checkpoint.byte_offset == original_offset
     assert checkpoint.content_fingerprint == original_fingerprint
+
+
+def test_ingestion_rejects_tampered_historical_event_and_rolls_back(
+    tmp_path,
+    session_factory,
+):
+    log_file = make_auth_log(tmp_path)
+    service = make_ingestion_service(log_file, session_factory)
+    first_result = service.run_once()
+    assert len(first_result.detections) == 1
+
+    source_id = f"linux-auth:{log_file.resolve()}"
+    checkpoint_before = get_checkpoint(session_factory, source_id)
+    assert checkpoint_before is not None
+
+    with session_factory() as session:
+        record = session.scalars(
+            select(EventRecord).order_by(EventRecord.event_timestamp)
+        ).first()
+        assert record is not None
+        record.normalized_payload = {
+            **record.normalized_payload,
+            "source_host": "tampered-host",
+        }
+        session.commit()
+
+    with log_file.open("a", encoding="utf-8") as file:
+        file.write(
+            "Nov 07 10:33:12 ubuntu sshd[1239]: "
+            "Failed password for alice from 192.168.1.10 "
+            "port 54326 ssh2\n"
+        )
+
+    event_count_before = count_records(session_factory, EventRecord)
+    detection_count_before = count_records(session_factory, DetectionRecord)
+
+    with pytest.raises(EventIntegrityError):
+        service.run_once()
+
+    assert count_records(session_factory, EventRecord) == event_count_before
+    assert count_records(session_factory, DetectionRecord) == detection_count_before
+
+    checkpoint_after = get_checkpoint(session_factory, source_id)
+    assert checkpoint_after.revision == checkpoint_before.revision
+    assert checkpoint_after.byte_offset == checkpoint_before.byte_offset
 
 
 def test_ingestion_supports_incremental_collector_without_log_path(
@@ -890,3 +936,694 @@ def test_systemd_ingestion_atomically_replays_and_advances_past_unsupported_entr
         assert record.raw_payload_format == "json"
         assert record.source_id == collector.source_id
         assert record.source_record_id == "cursor-supported"
+
+
+def make_wazuh_alert_line(alert_id):
+    import json
+
+    return json.dumps({
+        "timestamp": "2026-12-11T10:30:00.000+00:00",
+        "rule": {
+            "id": "5710",
+            "level": 10,
+            "description": "Multiple authentication failures",
+            "groups": ["authentication_failed", "sshd"],
+        },
+        "agent": {
+            "id": "001",
+            "name": "ubuntu-endpoint",
+            "ip": "192.168.1.20",
+        },
+        "manager": {"name": "wazuh-manager"},
+        "id": alert_id,
+        "full_log": "Failed password for admin",
+    }) + "\n"
+
+
+def make_wazuh_ingestion_service(alert_file, session_factory):
+    from engine.collectors.wazuh_jsonl import WazuhJSONLCollector
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+
+    return IngestionService(
+        collector=WazuhJSONLCollector(alert_file),
+        processor=processor,
+    )
+
+
+def test_wazuh_ingestion_persists_alert_evidence_and_checkpoint(
+    tmp_path,
+    session_factory,
+):
+    alert_file = tmp_path / "alerts.json"
+    original_line = make_wazuh_alert_line("alert-001")
+    alert_file.write_text(original_line, encoding="utf-8")
+
+    service = make_wazuh_ingestion_service(
+        alert_file,
+        session_factory,
+    )
+
+    result = service.run_once()
+
+    source_id = f"wazuh-alerts-jsonl:{alert_file.resolve()}"
+
+    assert result.events_processed == 1
+    assert result.detections == []
+    assert result.incidents == []
+    assert count_records(session_factory, EventRecord) == 1
+
+    with session_factory() as session:
+        record = session.scalar(select(EventRecord))
+        checkpoint = session.get(CollectorCheckpoint, source_id)
+
+        assert record is not None
+        assert record.source_id == source_id
+        assert record.source_record_id == "wazuh-manager:alert-001"
+        assert record.source_type == "wazuh"
+        assert record.raw_payload == original_line
+        assert record.raw_payload_format == "jsonl"
+        assert len(record.content_hash) == 64
+        assert record.normalized_payload["event_category"] == "wazuh_alert"
+        assert record.normalized_payload["attributes"]["wazuh_rule_id"] == "5710"
+
+        assert checkpoint is not None
+        assert checkpoint.byte_offset == alert_file.stat().st_size
+        assert checkpoint.device_id == alert_file.stat().st_dev
+        assert checkpoint.inode == alert_file.stat().st_ino
+        assert len(checkpoint.content_fingerprint) == 64
+
+
+def test_wazuh_ingestion_is_idempotent_on_repeat_runs(
+    tmp_path,
+    session_factory,
+):
+    alert_file = tmp_path / "alerts.json"
+    alert_file.write_text(
+        make_wazuh_alert_line("alert-001"),
+        encoding="utf-8",
+    )
+
+    service = make_wazuh_ingestion_service(
+        alert_file,
+        session_factory,
+    )
+
+    first_result = service.run_once()
+    second_result = service.run_once()
+
+    assert first_result.events_processed == 1
+    assert second_result.events_processed == 0
+    assert count_records(session_factory, EventRecord) == 1
+    assert count_records(session_factory, DetectionRecord) == 0
+
+
+def test_failed_wazuh_processing_does_not_advance_checkpoint(
+    tmp_path,
+    session_factory,
+    monkeypatch,
+):
+    alert_file = tmp_path / "alerts.json"
+    alert_file.write_text(
+        make_wazuh_alert_line("alert-001"),
+        encoding="utf-8",
+    )
+
+    service = make_wazuh_ingestion_service(
+        alert_file,
+        session_factory,
+    )
+    service.run_once()
+
+    source_id = f"wazuh-alerts-jsonl:{alert_file.resolve()}"
+    original_checkpoint = get_checkpoint(session_factory, source_id)
+
+    with alert_file.open("a", encoding="utf-8") as file:
+        file.write(make_wazuh_alert_line("alert-002"))
+
+    def fail_processing(events, **kwargs):
+        raise RuntimeError("Simulated Wazuh processing failure")
+
+    monkeypatch.setattr(
+        service.processor,
+        "process_collected",
+        fail_processing,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated Wazuh processing failure",
+    ):
+        service.run_once()
+
+    checkpoint = get_checkpoint(session_factory, source_id)
+
+    assert checkpoint.byte_offset == original_checkpoint.byte_offset
+    assert (
+        checkpoint.content_fingerprint
+        == original_checkpoint.content_fingerprint
+    )
+    assert count_records(session_factory, EventRecord) == 1
+
+
+def make_generic_connector_batch(source_id, event_id=None, cursor=None):
+    import json
+    from datetime import datetime
+
+    from engine.connectors import ConnectorBatch
+    from engine.models.collected_event import CollectedEvent
+    from engine.models.event import SecurityEvent
+
+    events = []
+    collected_events = []
+
+    if event_id is not None:
+        security_event = SecurityEvent(
+            event_id=event_id,
+            timestamp=datetime(2026, 12, 12, 8, 0, tzinfo=timezone.utc),
+            source_host="external-test-host",
+            source_type="external_test",
+            event_category="authentication",
+            event_action="login_failure",
+        )
+
+        raw_payload = json.dumps({
+            "event_id": event_id,
+            "message": "Test external security event",
+        })
+
+        collected_event = CollectedEvent.from_source(
+            security_event=security_event,
+            raw_payload=raw_payload,
+            raw_payload_format="json",
+            source_id=source_id,
+            source_record_id=event_id,
+        )
+
+        events.append(security_event)
+        collected_events.append(collected_event)
+
+    return ConnectorBatch(
+        events=events,
+        collected_events=collected_events,
+        checkpoint_data={"cursor": cursor},
+    )
+
+
+def test_generic_connector_persists_evidence_and_resumes_checkpoint(
+    session_factory,
+):
+    source_id = "external-test:checkpoint"
+    received_checkpoints = []
+
+    class FakeExternalConnector:
+        def collect_with_checkpoint(self, checkpoint_data):
+            received_checkpoints.append(checkpoint_data)
+
+            if checkpoint_data == {}:
+                return make_generic_connector_batch(
+                    source_id,
+                    event_id="external-event-001",
+                    cursor="cursor-001",
+                )
+
+            return make_generic_connector_batch(
+                source_id,
+                cursor="cursor-002",
+            )
+
+    connector = FakeExternalConnector()
+    connector.source_id = source_id
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    first_result = service.run_once()
+    second_result = service.run_once()
+
+    assert first_result.events_processed == 1
+    assert second_result.events_processed == 0
+    assert received_checkpoints == [
+        {},
+        {"cursor": "cursor-001"},
+    ]
+
+    with session_factory() as session:
+        checkpoint = session.get(CollectorCheckpoint, source_id)
+        record = session.scalar(select(EventRecord))
+
+        assert checkpoint is not None
+        assert checkpoint.checkpoint_data == {"cursor": "cursor-002"}
+        assert checkpoint.revision == 1
+
+        assert record is not None
+        assert record.source_id == source_id
+        assert record.source_record_id == "external-event-001"
+        assert record.raw_payload_format == "json"
+
+    assert count_records(session_factory, EventRecord) == 1
+
+
+def test_generic_connector_checkpoint_failure_rolls_back_batch(
+    session_factory,
+    monkeypatch,
+):
+    from engine.ingestion import service as ingestion_module
+
+    source_id = "external-test:rollback"
+
+    class FakeExternalConnector:
+        def __init__(self):
+            self.calls = 0
+
+        def collect_with_checkpoint(self, checkpoint_data):
+            self.calls += 1
+
+            if self.calls == 1:
+                return make_generic_connector_batch(
+                    source_id,
+                    cursor="cursor-001",
+                )
+
+            return make_generic_connector_batch(
+                source_id,
+                event_id="external-event-002",
+                cursor="cursor-002",
+            )
+
+    connector = FakeExternalConnector()
+    connector.source_id = source_id
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    service.run_once()
+
+    original_save = ingestion_module.save_generic_checkpoint
+
+    def fail_after_checkpoint_flush(session, **kwargs):
+        original_save(session, **kwargs)
+        raise RuntimeError("Simulated generic checkpoint failure")
+
+    monkeypatch.setattr(
+        ingestion_module,
+        "save_generic_checkpoint",
+        fail_after_checkpoint_flush,
+    )
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated generic checkpoint failure",
+    ):
+        service.run_once()
+
+    with session_factory() as session:
+        checkpoint = session.get(CollectorCheckpoint, source_id)
+
+        assert checkpoint is not None
+        assert checkpoint.checkpoint_data == {"cursor": "cursor-001"}
+        assert checkpoint.revision == 0
+
+    assert count_records(session_factory, EventRecord) == 0
+
+
+def test_generic_connector_rejects_evidence_from_another_source(
+    session_factory,
+):
+    source_id = "external-test:source-check"
+
+    class FakeExternalConnector:
+        def collect_with_checkpoint(self, checkpoint_data):
+            return make_generic_connector_batch(
+                "different-source",
+                event_id="external-event-003",
+                cursor="cursor-001",
+            )
+
+    connector = FakeExternalConnector()
+    connector.source_id = source_id
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    with pytest.raises(
+        ValueError,
+        match="source_id does not match",
+    ):
+        service.run_once()
+
+    assert count_records(session_factory, EventRecord) == 0
+    assert get_checkpoint(session_factory, source_id) is None
+
+
+
+def test_generic_connector_first_checkpoint_race_rolls_back_batch(
+    session_factory,
+):
+    from engine.database.repository import (
+        CheckpointConflictError,
+        get_collector_checkpoint,
+        save_generic_checkpoint,
+    )
+
+    source_id = "external-test:first-checkpoint-race"
+
+    class FakeExternalConnector:
+        def collect_with_checkpoint(self, checkpoint_data):
+            assert checkpoint_data == {}
+
+            # Simulate worker B creating the first checkpoint
+            # after worker A has already read an empty state.
+            with session_factory() as session:
+                with session.begin():
+                    save_generic_checkpoint(
+                        session,
+                        source_id=source_id,
+                        checkpoint_data={"cursor": "worker-b"},
+                        expected_checkpoint=None,
+                    )
+
+            # Worker A now attempts to process its own batch.
+            return make_generic_connector_batch(
+                source_id,
+                event_id="external-event-first-race",
+                cursor="worker-a",
+            )
+
+    connector = FakeExternalConnector()
+    connector.source_id = source_id
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    with pytest.raises(CheckpointConflictError):
+        service.run_once()
+
+    # Worker A's event must not be committed.
+    assert count_records(session_factory, EventRecord) == 0
+    assert count_records(session_factory, DetectionRecord) == 0
+    assert count_records(session_factory, DetectionEvent) == 0
+    assert count_records(session_factory, IncidentRecord) == 0
+
+    # Worker B's initial checkpoint must remain intact.
+    with session_factory() as session:
+        checkpoint = get_collector_checkpoint(session, source_id)
+
+        assert checkpoint is not None
+        assert checkpoint.checkpoint_data == {"cursor": "worker-b"}
+        assert checkpoint.revision == 0
+
+def test_generic_connector_stale_checkpoint_race_rolls_back_batch(
+    session_factory,
+):
+    from engine.connectors import ConnectorBatch
+    from engine.database.repository import (
+        CheckpointConflictError,
+        checkpoint_snapshot,
+        get_collector_checkpoint,
+        save_generic_checkpoint,
+    )
+
+    source_id = "external-test:concurrency"
+
+    # Establish an initial committed checkpoint.
+    with session_factory() as session:
+        with session.begin():
+            save_generic_checkpoint(
+                session,
+                source_id=source_id,
+                checkpoint_data={"cursor": "initial"},
+                expected_checkpoint=None,
+            )
+
+    class FakeExternalConnector:
+        def collect_with_checkpoint(self, checkpoint_data):
+            assert checkpoint_data == {"cursor": "initial"}
+
+            return make_generic_connector_batch(
+                source_id,
+                event_id="external-event-race-001",
+                cursor="worker-a",
+            )
+
+    connector = FakeExternalConnector()
+    connector.source_id = source_id
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    original_collect = connector.collect_with_checkpoint
+
+    def collect_then_advance(checkpoint_data):
+        batch = original_collect(checkpoint_data)
+
+        # Simulate worker B committing before worker A.
+        with session_factory() as session:
+            with session.begin():
+                current = get_collector_checkpoint(session, source_id)
+
+                save_generic_checkpoint(
+                    session,
+                    source_id=source_id,
+                    checkpoint_data={"cursor": "worker-b"},
+                    expected_checkpoint=checkpoint_snapshot(current),
+                )
+
+        return batch
+
+    connector.collect_with_checkpoint = collect_then_advance
+
+    with pytest.raises(CheckpointConflictError):
+        service.run_once()
+
+    # Worker A's batch must not be committed.
+    assert count_records(session_factory, EventRecord) == 0
+    assert count_records(session_factory, DetectionRecord) == 0
+    assert count_records(session_factory, DetectionEvent) == 0
+    assert count_records(session_factory, IncidentRecord) == 0
+
+    # Worker B's checkpoint must remain intact.
+    with session_factory() as session:
+        checkpoint = session.get(CollectorCheckpoint, source_id)
+
+        assert checkpoint is not None
+        assert checkpoint.checkpoint_data == {"cursor": "worker-b"}
+        assert checkpoint.revision == 1
+
+
+def test_wazuh_jsonl_connector_ingests_and_resumes_atomically(
+    tmp_path,
+    session_factory,
+):
+    import json
+
+    from engine.connectors import WazuhJSONLConnector
+
+    path = tmp_path / "wazuh-alerts.json"
+
+    def make_alert(alert_id):
+        return {
+            "timestamp": "2026-12-11T10:30:00.000+00:00",
+            "rule": {
+                "id": "5710",
+                "level": 10,
+                "description": "Multiple authentication failures",
+                "groups": ["authentication_failed", "sshd"],
+            },
+            "agent": {
+                "id": "001",
+                "name": "ubuntu-endpoint",
+                "ip": "192.168.1.20",
+            },
+            "id": alert_id,
+            "full_log": "Failed password for admin",
+        }
+
+    first_line = json.dumps(make_alert("wazuh-alert-001")) + "\n"
+    path.write_text(first_line, encoding="utf-8")
+
+    connector = WazuhJSONLConnector(
+        path,
+        manager_name="test-manager",
+    )
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[]),
+        session_factory=session_factory,
+    )
+    service = IngestionService(connector, processor)
+
+    first_result = service.run_once()
+
+    assert first_result.events_processed == 1
+    assert count_records(session_factory, EventRecord) == 1
+
+    second_line = json.dumps(make_alert("wazuh-alert-002")) + "\n"
+
+    with path.open("a", encoding="utf-8") as file:
+        file.write(second_line)
+
+    second_result = service.run_once()
+
+    assert second_result.events_processed == 1
+    assert count_records(session_factory, EventRecord) == 2
+
+    third_result = service.run_once()
+
+    assert third_result.events_processed == 0
+    assert count_records(session_factory, EventRecord) == 2
+
+    with session_factory() as session:
+        checkpoint = session.get(
+            CollectorCheckpoint,
+            connector.source_id,
+        )
+        records = session.scalars(
+            select(EventRecord).order_by(EventRecord.source_record_id)
+        ).all()
+
+        assert checkpoint is not None
+        assert checkpoint.revision == 2
+        assert checkpoint.checkpoint_data["version"] == 1
+        assert checkpoint.checkpoint_data["byte_offset"] == (
+            len(first_line.encode("utf-8"))
+            + len(second_line.encode("utf-8"))
+        )
+
+        assert len(records) == 2
+
+        assert [
+            record.source_record_id
+            for record in records
+        ] == [
+            "test-manager:wazuh-alert-001",
+            "test-manager:wazuh-alert-002",
+        ]
+
+        assert all(
+            record.source_id == connector.source_id
+            for record in records
+        )
+        assert all(
+            record.raw_payload_format == "jsonl"
+            for record in records
+        )
+
+        assert records[0].raw_payload == first_line
+        assert records[1].raw_payload == second_line
+        assert all(record.record_integrity_hash for record in records)
+
+
+def test_wazuh_jsonl_checkpoint_survives_service_restart(
+    tmp_path,
+    session_factory,
+):
+    import json
+
+    from engine.connectors import WazuhJSONLConnector
+
+    path = tmp_path / "wazuh-restart-alerts.json"
+
+    def make_alert(alert_id):
+        return {
+            "timestamp": "2026-12-11T10:30:00.000+00:00",
+            "rule": {
+                "id": "5710",
+                "level": 10,
+                "description": "Multiple authentication failures",
+                "groups": ["authentication_failed", "sshd"],
+            },
+            "agent": {
+                "id": "001",
+                "name": "ubuntu-endpoint",
+                "ip": "192.168.1.20",
+            },
+            "id": alert_id,
+            "full_log": "Failed password for admin",
+        }
+
+    first_line = json.dumps(make_alert("restart-alert-001")) + "\n"
+    path.write_text(first_line, encoding="utf-8")
+
+    def make_service():
+        connector = WazuhJSONLConnector(
+            path,
+            manager_name="restart-test-manager",
+        )
+        processor = EventProcessor(
+            detection_engine=DetectionEngine(rules=[]),
+            session_factory=session_factory,
+        )
+        return connector, IngestionService(connector, processor)
+
+    # First process lifetime.
+    first_connector, first_service = make_service()
+    first_result = first_service.run_once()
+
+    assert first_result.events_processed == 1
+    assert count_records(session_factory, EventRecord) == 1
+
+    # Simulate a process restart: discard the original service and
+    # construct a new connector and processor using the same DB and file.
+    second_connector, second_service = make_service()
+
+    assert second_connector.source_id == first_connector.source_id
+
+    # The persisted checkpoint must prevent the first alert being replayed.
+    restart_result = second_service.run_once()
+
+    assert restart_result.events_processed == 0
+    assert count_records(session_factory, EventRecord) == 1
+
+    # New data after restart must still be collected.
+    second_line = json.dumps(make_alert("restart-alert-002")) + "\n"
+
+    with path.open("a", encoding="utf-8") as file:
+        file.write(second_line)
+
+    append_result = second_service.run_once()
+
+    assert append_result.events_processed == 1
+    assert count_records(session_factory, EventRecord) == 2
+
+    with session_factory() as session:
+        checkpoint = session.get(
+            CollectorCheckpoint,
+            second_connector.source_id,
+        )
+        records = session.scalars(
+            select(EventRecord).order_by(EventRecord.source_record_id)
+        ).all()
+
+        assert checkpoint is not None
+        assert checkpoint.revision == 2
+        assert checkpoint.checkpoint_data["byte_offset"] == (
+            len(first_line.encode("utf-8"))
+            + len(second_line.encode("utf-8"))
+        )
+
+        assert [
+            record.source_record_id
+            for record in records
+        ] == [
+            "restart-test-manager:restart-alert-001",
+            "restart-test-manager:restart-alert-002",
+        ]

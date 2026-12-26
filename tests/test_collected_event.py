@@ -118,3 +118,14 @@ def test_collected_event_fields_are_frozen(security_event):
 
     with pytest.raises(ValidationError):
         collected.source_id = "changed-source"
+
+
+def test_direct_construction_rejects_hash_that_does_not_match_raw_payload(
+    security_event,
+):
+    collected = make_collected_event(security_event)
+    values = collected.model_dump()
+    values["content_hash"] = "0" * 64
+
+    with pytest.raises(ValidationError, match="content_hash"):
+        CollectedEvent(**values)

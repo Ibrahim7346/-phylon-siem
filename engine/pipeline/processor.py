@@ -1,4 +1,7 @@
 from dataclasses import dataclass
+from datetime import timedelta
+from functools import partial
+from threading import RLock
 from typing import Callable
 
 from sqlalchemy import select
@@ -9,15 +12,22 @@ from engine.correlation.engine import (
     detection_matches_incident,
 )
 from engine.database.config import SessionLocal
-from engine.database.models import DetectionRecord, IncidentRecord
+from engine.database.models import (
+    DetectionRecord,
+    DetectionRuleSetting,
+    EventRecord,
+    IncidentRecord,
+)
 from engine.database.repository import (
     enrich_incident,
     link_detection_events,
     save_detection_if_absent,
     save_event,
     save_incident,
+    verify_event_record_integrity,
 )
 from engine.detectors.engine import DetectionEngine
+from engine.detectors.catalogue import DETECTION_RULES_BY_FUNCTION
 from engine.models.collected_event import CollectedEvent
 from engine.models.detection import Detection
 from engine.models.event import SecurityEvent
@@ -97,6 +107,7 @@ class EventProcessor:
         self.detection_engine = detection_engine
         self.session_factory = session_factory
         self.correlation_window_seconds = correlation_window_seconds
+        self._processing_lock = RLock()
 
     def process(self, events: list[SecurityEvent]) -> ProcessingResult:
         """Process normalized events using the backwards-compatible path."""
@@ -127,12 +138,86 @@ class EventProcessor:
         collected_events: list[CollectedEvent] | None = None,
         checkpoint_callback: Callable[[Session], None] | None = None,
     ) -> ProcessingResult:
+        """Serialize processing around the shared detection engine state."""
+
+        with self._processing_lock:
+            return self._process_locked(
+                events,
+                collected_events=collected_events,
+                checkpoint_callback=checkpoint_callback,
+            )
+
+    def _process_locked(
+        self,
+        events: list[SecurityEvent],
+        collected_events: list[CollectedEvent] | None = None,
+        checkpoint_callback: Callable[[Session], None] | None = None,
+    ) -> ProcessingResult:
         """Process events and persist the batch in one database transaction."""
 
         state_snapshot = self.detection_engine.snapshot_state()
 
         try:
-            detections = self.detection_engine.process(events)
+            with self.session_factory() as settings_session:
+                rule_settings = {
+                    setting.rule_id: setting
+                    for setting in settings_session.scalars(
+                        select(DetectionRuleSetting)
+                    ).all()
+                }
+
+            active_rules = []
+            historical_rule_configs = []
+
+            for rule in self.detection_engine.rules:
+                definition = DETECTION_RULES_BY_FUNCTION.get(rule)
+
+                # Custom rules are not affected by built-in rule settings.
+                if definition is None:
+                    active_rules.append(rule)
+                    continue
+
+                setting = rule_settings.get(definition.rule_id)
+
+                enabled = (
+                    setting.enabled
+                    if setting is not None
+                    else definition.default_enabled
+                )
+
+                if not enabled:
+                    continue
+
+                # Rules without configurable parameters remain unchanged.
+                if definition.default_threshold is None:
+                    active_rules.append(rule)
+                    continue
+
+                threshold = (
+                    setting.threshold
+                    if setting is not None
+                    and setting.threshold is not None
+                    else definition.default_threshold
+                )
+                window_seconds = (
+                    setting.window_seconds
+                    if setting is not None
+                    and setting.window_seconds is not None
+                    else definition.default_window_seconds
+                )
+
+                configured_rule = partial(
+                    rule,
+                    threshold=threshold,
+                    window_seconds=window_seconds,
+                )
+
+                if collected_events is not None:
+                    historical_rule_configs.append(
+                        (configured_rule, window_seconds)
+                    )
+                else:
+                    active_rules.append(configured_rule)
 
             new_detections: list[Detection] = []
             resulting_incidents: dict[str, Incident] = {}
@@ -141,9 +226,83 @@ class EventProcessor:
                 with session.begin():
                     # Raw and normalized event representations are committed
                     # atomically with detections, associations, and incidents.
+                    new_event_ids = set()
+
                     if collected_events is not None:
                         for collected_event in collected_events:
-                            save_event(session, collected_event)
+                            record, created = save_event(
+                                session,
+                                collected_event,
+                            )
+                            if created:
+                                new_event_ids.add(record.event_id)
+
+                    rules_to_run = list(active_rules)
+
+                    if (
+                        collected_events is not None
+                        and historical_rule_configs
+                        and new_event_ids
+                    ):
+                        max_window = max(
+                            window_seconds
+                            for _, window_seconds
+                            in historical_rule_configs
+                        )
+
+                        earliest_timestamp = min(
+                            event.timestamp for event in events
+                        )
+                        latest_timestamp = max(
+                            event.timestamp for event in events
+                        )
+
+                        historical_records = session.scalars(
+                            select(EventRecord).where(
+                                EventRecord.event_timestamp
+                                >= earliest_timestamp - timedelta(
+                                    seconds=max_window
+                                ),
+                                EventRecord.event_timestamp
+                                <= latest_timestamp + timedelta(
+                                    seconds=max_window
+                                ),
+                            )
+                        ).all()
+
+                        for record in historical_records:
+                            verify_event_record_integrity(record)
+
+                        historical_events = [
+                            SecurityEvent.model_validate(
+                                record.normalized_payload
+                            )
+                            for record in historical_records
+                        ]
+
+                        newly_ingested_ids = frozenset(new_event_ids)
+
+                        for detector, _ in historical_rule_configs:
+                            def historical_rule(
+                                _current_events,
+                                detector=detector,
+                                context=historical_events,
+                                new_ids=newly_ingested_ids,
+                            ):
+                                return [
+                                    detection
+                                    for detection in detector(context)
+                                    if new_ids.intersection(
+                                        detection.event_ids
+                                    )
+                                ]
+
+                            rules_to_run.append(historical_rule)
+
+                    detections = self.detection_engine.process(
+                        events,
+                        rules=rules_to_run,
+                    )
 
                     for detection in detections:
                         detection_record, created = save_detection_if_absent(
@@ -224,8 +383,6 @@ class EventProcessor:
                     # correlation engine applies the exact identity and
                     # time-window rules.
                     if new_detections:
-                        from datetime import timedelta
-
                         earliest_new = min(
                             item.first_seen for item in new_detections
                         )

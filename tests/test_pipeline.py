@@ -775,6 +775,52 @@ def test_collected_pipeline_rolls_back_missing_evidence_and_engine_state(
     assert count_records(session_factory, IncidentRecord) == 0
 
 
+
+def test_collected_pipeline_rolls_back_when_checkpoint_callback_fails(
+    session_factory,
+):
+    from engine.detectors.brute_force import detect_brute_force
+
+    engine = DetectionEngine(rules=[detect_brute_force])
+    processor = EventProcessor(
+        detection_engine=engine,
+        session_factory=session_factory,
+    )
+    collected_events = make_collected_events()
+    original_state = engine.snapshot_state()
+
+    def fail_checkpoint(session):
+        # Confirm the callback runs after the batch writes, but
+        # before the transaction commits.
+        assert session.scalar(
+            select(func.count()).select_from(EventRecord)
+        ) == 5
+        assert session.scalar(
+            select(func.count()).select_from(DetectionRecord)
+        ) == 1
+        assert session.scalar(
+            select(func.count()).select_from(DetectionEvent)
+        ) == 5
+
+        raise RuntimeError("Simulated checkpoint persistence failure")
+
+    with pytest.raises(
+        RuntimeError,
+        match="Simulated checkpoint persistence failure",
+    ):
+        processor.process_collected(
+            collected_events,
+            checkpoint_callback=fail_checkpoint,
+        )
+
+    assert engine.snapshot_state() == original_state
+
+    assert count_records(session_factory, EventRecord) == 0
+    assert count_records(session_factory, DetectionRecord) == 0
+    assert count_records(session_factory, DetectionEvent) == 0
+    assert count_records(session_factory, IncidentRecord) == 0
+
+
 def test_pipeline_correlates_unassigned_detections_across_batches(
     session_factory,
 ):
@@ -1014,3 +1060,640 @@ def test_pipeline_enriches_unique_historical_unassigned_detection(
 
     assert count_records(session_factory, DetectionRecord) == 4
     assert count_records(session_factory, IncidentRecord) == 1
+
+
+def test_pipeline_skips_disabled_builtin_rule_but_runs_custom_rules(
+    session_factory,
+):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "pipeline.admin",
+            "Strong-Pipeline-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=False,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    custom_rule_calls = []
+
+    def custom_rule(events):
+        custom_rule_calls.append(len(events))
+        return []
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_brute_force, custom_rule],
+        ),
+        session_factory=session_factory,
+    )
+
+    result = processor.process(make_failed_attempts())
+
+    assert result.detections == []
+    assert custom_rule_calls == [len(make_failed_attempts())]
+    assert count_records(session_factory, DetectionRecord) == 0
+
+
+def test_pipeline_runs_builtin_rule_when_no_override_exists(
+    session_factory,
+):
+    from engine.detectors.brute_force import detect_brute_force
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_brute_force],
+        ),
+        session_factory=session_factory,
+    )
+
+    result = processor.process(make_failed_attempts())
+
+    assert any(
+        detection.rule_id == "PHY-AUTH-001"
+        for detection in result.detections
+    )
+    assert count_records(session_factory, DetectionRecord) >= 1
+
+
+def test_pipeline_uses_configured_detection_threshold(session_factory):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "threshold.admin",
+            "Strong-Threshold-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=True,
+                threshold=3,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[detect_brute_force]),
+        session_factory=session_factory,
+    )
+
+    result = processor.process(make_failed_attempts(count=3))
+
+    assert any(
+        detection.rule_id == "PHY-AUTH-001"
+        for detection in result.detections
+    )
+
+
+def test_pipeline_uses_configured_detection_window(session_factory):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "window.admin",
+            "Strong-Window-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=400,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[detect_brute_force]),
+        session_factory=session_factory,
+    )
+
+    result = processor.process(
+        make_failed_attempts(count=5, interval=90)
+    )
+
+    assert any(
+        detection.rule_id == "PHY-AUTH-001"
+        for detection in result.detections
+    )
+
+
+def test_pipeline_uses_configured_sudo_threshold(session_factory):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.sudo_authentication import (
+        detect_sudo_authentication_failures,
+    )
+    from tests.test_sudo_authentication import make_failures
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "sudo.threshold.admin",
+            "Strong-Sudo-Threshold-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-LINUX-SUDO-001",
+                enabled=True,
+                threshold=3,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures],
+        ),
+        session_factory=session_factory,
+    )
+
+    result = processor.process(make_failures(count=3))
+
+    assert any(
+        detection.rule_id == "PHY-LINUX-SUDO-001"
+        for detection in result.detections
+    )
+
+
+def test_collected_authentication_threshold_spans_batches(
+    session_factory,
+):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "cross.batch.auth.admin",
+            "Strong-Cross-Batch-Auth-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_brute_force],
+        ),
+        session_factory=session_factory,
+    )
+
+    events = make_failed_attempts(count=5)
+
+    first_result = processor.process_collected(
+        make_collected_events(events[:3])
+    )
+
+    assert first_result.detections == []
+    assert count_records(session_factory, EventRecord) == 3
+
+    second_batch = make_collected_events(events[3:])
+    second_result = processor.process_collected(second_batch)
+
+    assert len(second_result.detections) == 1
+    detection = second_result.detections[0]
+
+    assert detection.rule_id == "PHY-AUTH-001"
+    assert set(detection.event_ids) == {
+        event.event_id for event in events
+    }
+
+    replay_result = processor.process_collected(second_batch)
+
+    assert replay_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 1
+    assert count_records(session_factory, DetectionEvent) == 5
+
+
+def test_collected_sudo_threshold_spans_batches(
+    session_factory,
+):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.sudo_authentication import (
+        detect_sudo_authentication_failures,
+    )
+    from tests.test_sudo_authentication import make_failures
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "cross.batch.sudo.admin",
+            "Strong-Cross-Batch-Sudo-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-LINUX-SUDO-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures],
+        ),
+        session_factory=session_factory,
+    )
+
+    events = make_failures(count=5)
+
+    first_result = processor.process_collected(
+        make_collected_events(events[:3])
+    )
+
+    assert first_result.detections == []
+    assert count_records(session_factory, EventRecord) == 3
+
+    second_batch = make_collected_events(events[3:])
+    second_result = processor.process_collected(second_batch)
+
+    assert len(second_result.detections) == 1
+    detection = second_result.detections[0]
+
+    assert detection.rule_id == "PHY-LINUX-SUDO-001"
+    assert set(detection.event_ids) == {
+        event.event_id for event in events
+    }
+
+    replay_result = processor.process_collected(second_batch)
+
+    assert replay_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 1
+    assert count_records(session_factory, DetectionEvent) == 5
+
+
+def test_collected_authentication_threshold_excludes_expired_history(
+    session_factory,
+):
+    from datetime import timedelta
+
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "expired.auth.admin",
+            "Strong-Expired-Auth-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_brute_force],
+        ),
+        session_factory=session_factory,
+    )
+
+    events = make_failed_attempts(count=5)
+    first_batch = events[:3]
+    second_batch = [
+        event.model_copy(
+            update={
+                "timestamp": event.timestamp + timedelta(seconds=600)
+            }
+        )
+        for event in events[3:]
+    ]
+
+    first_result = processor.process_collected(
+        make_collected_events(first_batch)
+    )
+    second_result = processor.process_collected(
+        make_collected_events(second_batch)
+    )
+
+    assert first_result.detections == []
+    assert second_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 0
+
+
+def test_collected_sudo_threshold_excludes_expired_history(
+    session_factory,
+):
+    from datetime import timedelta
+
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.sudo_authentication import (
+        detect_sudo_authentication_failures,
+    )
+    from tests.test_sudo_authentication import make_failures
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "expired.sudo.admin",
+            "Strong-Expired-Sudo-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-LINUX-SUDO-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures],
+        ),
+        session_factory=session_factory,
+    )
+
+    events = make_failures(count=5)
+    first_batch = events[:3]
+    second_batch = [
+        event.model_copy(
+            update={
+                "timestamp": event.timestamp + timedelta(seconds=600)
+            }
+        )
+        for event in events[3:]
+    ]
+
+    first_result = processor.process_collected(
+        make_collected_events(first_batch)
+    )
+    second_result = processor.process_collected(
+        make_collected_events(second_batch)
+    )
+
+    assert first_result.detections == []
+    assert second_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 0
+
+
+def test_collected_authentication_threshold_survives_processor_restart(
+    session_factory,
+):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.brute_force import detect_brute_force
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "restart.auth.admin",
+            "Strong-Restart-Auth-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-AUTH-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    first_processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[detect_brute_force]),
+        session_factory=session_factory,
+    )
+
+    events = make_failed_attempts(count=5)
+
+    first_result = first_processor.process_collected(
+        make_collected_events(events[:3])
+    )
+
+    assert first_result.detections == []
+    assert count_records(session_factory, EventRecord) == 3
+
+    # Simulate a restart: discard the first processor and engine.
+    restarted_processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[detect_brute_force]),
+        session_factory=session_factory,
+    )
+
+    second_batch = make_collected_events(events[3:])
+    second_result = restarted_processor.process_collected(second_batch)
+
+    assert len(second_result.detections) == 1
+    assert second_result.detections[0].rule_id == "PHY-AUTH-001"
+    assert set(second_result.detections[0].event_ids) == {
+        event.event_id for event in events
+    }
+
+    # A further restart and replay must not create another detection.
+    replay_processor = EventProcessor(
+        detection_engine=DetectionEngine(rules=[detect_brute_force]),
+        session_factory=session_factory,
+    )
+    replay_result = replay_processor.process_collected(second_batch)
+
+    assert replay_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 1
+    assert count_records(session_factory, DetectionEvent) == 5
+
+
+def test_collected_sudo_threshold_survives_processor_restart(
+    session_factory,
+):
+    from engine.auth.service import create_analyst
+    from engine.database.models import DetectionRuleSetting
+    from engine.detectors.sudo_authentication import (
+        detect_sudo_authentication_failures,
+    )
+    from tests.test_sudo_authentication import make_failures
+
+    with session_factory() as session:
+        admin = create_analyst(
+            session,
+            "restart.sudo.admin",
+            "Strong-Restart-Sudo-Password-123!",
+            role="admin",
+        )
+        session.add(
+            DetectionRuleSetting(
+                rule_id="PHY-LINUX-SUDO-001",
+                enabled=True,
+                threshold=5,
+                window_seconds=300,
+                updated_by_user_id=admin.user_id,
+            )
+        )
+        session.commit()
+
+    first_processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures]
+        ),
+        session_factory=session_factory,
+    )
+
+    events = make_failures(count=5)
+
+    first_result = first_processor.process_collected(
+        make_collected_events(events[:3])
+    )
+
+    assert first_result.detections == []
+    assert count_records(session_factory, EventRecord) == 3
+
+    # Simulate a restart with a fresh processor and detection engine.
+    restarted_processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures]
+        ),
+        session_factory=session_factory,
+    )
+
+    second_batch = make_collected_events(events[3:])
+    second_result = restarted_processor.process_collected(second_batch)
+
+    assert len(second_result.detections) == 1
+    assert second_result.detections[0].rule_id == "PHY-LINUX-SUDO-001"
+    assert set(second_result.detections[0].event_ids) == {
+        event.event_id for event in events
+    }
+
+    # Replaying after another restart must remain idempotent.
+    replay_processor = EventProcessor(
+        detection_engine=DetectionEngine(
+            rules=[detect_sudo_authentication_failures]
+        ),
+        session_factory=session_factory,
+    )
+    replay_result = replay_processor.process_collected(second_batch)
+
+    assert replay_result.detections == []
+    assert count_records(session_factory, EventRecord) == 5
+    assert count_records(session_factory, DetectionRecord) == 1
+    assert count_records(session_factory, DetectionEvent) == 5
+
+
+def test_event_processor_serializes_concurrent_processing(
+    session_factory,
+    monkeypatch,
+):
+    from threading import Event, Thread
+
+    processor = EventProcessor(
+        detection_engine=make_engine(),
+        session_factory=session_factory,
+    )
+
+    first_entered = Event()
+    release_first = Event()
+    second_started = Event()
+    second_entered = Event()
+    errors = []
+
+    def controlled_processing(
+        events,
+        collected_events=None,
+        checkpoint_callback=None,
+    ):
+        import threading
+
+        if threading.current_thread().name == "first-processor-call":
+            first_entered.set()
+            if not release_first.wait(timeout=5):
+                raise RuntimeError("Timed out waiting to release first call")
+        else:
+            second_entered.set()
+
+        return None
+
+    monkeypatch.setattr(
+        processor,
+        "_process_locked",
+        controlled_processing,
+    )
+
+    def run_processing():
+        try:
+            import threading
+
+            if threading.current_thread().name == "second-processor-call":
+                second_started.set()
+
+            processor.process([])
+        except Exception as exc:
+            errors.append(exc)
+
+    first = Thread(target=run_processing, name="first-processor-call")
+    second = Thread(target=run_processing, name="second-processor-call")
+
+    first.start()
+    assert first_entered.wait(timeout=5)
+
+    second.start()
+    assert second_started.wait(timeout=5)
+
+    try:
+        assert not second_entered.wait(timeout=0.2)
+    finally:
+        release_first.set()
+
+    first.join(timeout=5)
+    second.join(timeout=5)
+
+    assert not first.is_alive()
+    assert not second.is_alive()
+    assert not errors
+    assert second_entered.is_set()

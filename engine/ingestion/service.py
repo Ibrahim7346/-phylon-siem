@@ -1,4 +1,7 @@
+from copy import deepcopy
 from typing import Protocol
+
+from engine.connectors import ConnectorBatch
 
 from engine.models.event import SecurityEvent
 from engine.pipeline.processor import EventProcessor, ProcessingResult
@@ -7,6 +10,7 @@ from engine.database.repository import (
     get_collector_checkpoint,
     save_collector_checkpoint,
     save_journal_checkpoint,
+    save_generic_checkpoint,
 )
 
 
@@ -22,6 +26,64 @@ class IngestionService:
 
     def run_once(self) -> ProcessingResult:
         """Collect and process events with atomic checkpoint advancement."""
+
+        generic_collect = getattr(
+            self.collector,
+            "collect_with_checkpoint",
+            None,
+        )
+
+        if generic_collect is not None:
+            source_id = getattr(self.collector, "source_id", None)
+
+            if (
+                not isinstance(source_id, str)
+                or not source_id.strip()
+                or len(source_id) > 255
+            ):
+                raise ValueError(
+                    "External connectors must provide a valid source_id "
+                    "of at most 255 characters."
+                )
+
+            session_factory = self.processor.session_factory
+
+            with session_factory() as session:
+                checkpoint = get_collector_checkpoint(session, source_id)
+                expected_checkpoint = checkpoint_snapshot(checkpoint)
+
+            checkpoint_data = (
+                deepcopy(expected_checkpoint.checkpoint_data)
+                if expected_checkpoint is not None
+                else {}
+            )
+
+            batch = generic_collect(checkpoint_data)
+
+            if not isinstance(batch, ConnectorBatch):
+                raise TypeError(
+                    "External connectors must return a ConnectorBatch."
+                )
+
+            for index, evidence in enumerate(batch.collected_events):
+                if evidence.source_id != source_id:
+                    raise ValueError(
+                        f"collected_events[{index}] source_id does not "
+                        "match the connector source_id."
+                    )
+
+            def advance_generic_checkpoint(session):
+                save_generic_checkpoint(
+                    session,
+                    source_id=source_id,
+                    checkpoint_data=batch.checkpoint_data,
+                    expected_checkpoint=expected_checkpoint,
+                )
+
+            return self.processor.process_collected(
+                batch.collected_events,
+                checkpoint_callback=advance_generic_checkpoint,
+            )
 
         journal_collect = getattr(
             self.collector,

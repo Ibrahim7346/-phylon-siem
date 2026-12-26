@@ -1,6 +1,9 @@
 from dataclasses import dataclass
+import hashlib
+import json
+from typing import Any
 
-from sqlalchemy import select, update
+from sqlalchemy import func, select, update
 from sqlalchemy.exc import IntegrityError
 from sqlalchemy.orm import Session, selectinload
 
@@ -9,13 +12,18 @@ from engine.database.models import (
     IncidentRecord,
     IncidentDetection,
     CollectorCheckpoint,
+    ConnectorRegistry,
     EventRecord,
     DetectionEvent,
     IncidentAuditEvent,
+    utc_now,
 )
 from engine.models.detection import Detection
 from engine.models.collected_event import CollectedEvent
 from engine.models.incident import Incident
+from engine.database.integrity import (
+    calculate_event_record_integrity_hash,
+)
 
 
 @dataclass(frozen=True)
@@ -28,10 +36,61 @@ class CheckpointSnapshot:
     byte_offset: int
     content_fingerprint: str | None
     journal_cursor: str | None
+    _checkpoint_data_json: str
+    revision: int
+
+    @property
+    def checkpoint_data(self) -> dict[str, Any]:
+        """Return a fresh copy of the checkpoint state."""
+        return json.loads(self._checkpoint_data_json)
 
 
 class CheckpointConflictError(Exception):
     """Raised when a checkpoint changed after a collector read it."""
+
+
+class EventIntegrityError(Exception):
+    """Raised when persisted raw event evidence fails hash verification."""
+
+
+def verify_event_record_integrity(record: EventRecord) -> None:
+    """Verify raw evidence and the complete persisted event record."""
+
+    expected_content_hash = hashlib.sha256(
+        record.raw_payload.encode("utf-8")
+    ).hexdigest()
+
+    if record.content_hash != expected_content_hash:
+        raise EventIntegrityError(
+            "Stored event evidence failed integrity verification."
+        )
+
+    try:
+        expected_record_hash = calculate_event_record_integrity_hash(
+            event_id=record.event_id,
+            source_id=record.source_id,
+            source_record_id=record.source_record_id,
+            source_type=record.source_type,
+            event_timestamp=record.event_timestamp,
+            received_at=record.received_at,
+            raw_payload=record.raw_payload,
+            raw_payload_format=record.raw_payload_format,
+            normalized_payload=record.normalized_payload,
+            content_hash=record.content_hash,
+            schema_version=record.schema_version,
+        )
+    except (TypeError, ValueError):
+        raise EventIntegrityError(
+            "Stored event evidence failed integrity verification."
+        ) from None
+
+    if (
+        not record.record_integrity_hash
+        or record.record_integrity_hash != expected_record_hash
+    ):
+        raise EventIntegrityError(
+            "Stored event evidence failed integrity verification."
+        )
 
 
 def checkpoint_snapshot(
@@ -49,6 +108,13 @@ def checkpoint_snapshot(
         byte_offset=checkpoint.byte_offset,
         content_fingerprint=checkpoint.content_fingerprint,
         journal_cursor=checkpoint.journal_cursor,
+        _checkpoint_data_json=json.dumps(
+            checkpoint.checkpoint_data,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        ),
+        revision=checkpoint.revision,
     )
 
 
@@ -60,6 +126,7 @@ def _checkpoint_snapshot_conditions(
     conditions = [
         CollectorCheckpoint.source_id == expected.source_id,
         CollectorCheckpoint.byte_offset == expected.byte_offset,
+        CollectorCheckpoint.revision == expected.revision,
     ]
 
     for column, value in (
@@ -132,6 +199,15 @@ def save_event(
     newly created record and whether it was newly created.
     """
 
+    expected_hash = hashlib.sha256(
+        collected_event.raw_payload.encode("utf-8")
+    ).hexdigest()
+
+    if collected_event.content_hash != expected_hash:
+        raise ValueError(
+            "content_hash does not match the raw_payload"
+        )
+
     existing = session.scalars(
         select(EventRecord).where(
             EventRecord.source_id == collected_event.source_id,
@@ -140,6 +216,7 @@ def save_event(
     ).first()
 
     if existing is not None:
+        verify_event_record_integrity(existing)
         return existing, False
 
     conflicting_event = session.get(
@@ -161,11 +238,28 @@ def save_event(
         source_record_id=collected_event.source_record_id,
         source_type=security_event.source_type,
         event_timestamp=security_event.timestamp,
+        received_at=utc_now(),
         raw_payload=collected_event.raw_payload,
         raw_payload_format=collected_event.raw_payload_format,
         normalized_payload=security_event.model_dump(mode="json"),
         content_hash=collected_event.content_hash,
         schema_version=security_event.schema_version,
+    )
+
+    record.record_integrity_hash = (
+        calculate_event_record_integrity_hash(
+            event_id=record.event_id,
+            source_id=record.source_id,
+            source_record_id=record.source_record_id,
+            source_type=record.source_type,
+            event_timestamp=record.event_timestamp,
+            received_at=record.received_at,
+            raw_payload=record.raw_payload,
+            raw_payload_format=record.raw_payload_format,
+            normalized_payload=record.normalized_payload,
+            content_hash=record.content_hash,
+            schema_version=record.schema_version,
+        )
     )
 
     session.add(record)
@@ -702,6 +796,8 @@ def get_incident(
         .options(
             selectinload(IncidentRecord.detection_links)
             .selectinload(IncidentDetection.detection)
+            .selectinload(DetectionRecord.event_links)
+            .selectinload(DetectionEvent.event)
         )
         .where(IncidentRecord.incident_id == incident_id)
     )
@@ -784,6 +880,47 @@ def list_incidents(
 
 
 
+def get_incident_statistics(session: Session) -> dict[str, Any]:
+    """Return system-wide incident counts grouped by severity and status."""
+
+    severity_counts = {
+        "info": 0,
+        "low": 0,
+        "medium": 0,
+        "high": 0,
+        "critical": 0,
+    }
+    status_counts = {
+        "open": 0,
+        "investigating": 0,
+        "resolved": 0,
+    }
+
+    rows = session.execute(
+        select(
+            IncidentRecord.severity,
+            IncidentRecord.status,
+            func.count(),
+        ).group_by(
+            IncidentRecord.severity,
+            IncidentRecord.status,
+        )
+    ).all()
+
+    total = 0
+
+    for severity, status, count in rows:
+        severity_counts[severity] += count
+        status_counts[status] += count
+        total += count
+
+    return {
+        "total": total,
+        "statuses": status_counts,
+        "severity": severity_counts,
+    }
+
+
 def get_collector_checkpoint(
     session: Session,
     source_id: str,
@@ -831,6 +968,7 @@ def save_collector_checkpoint(
             inode=inode,
             byte_offset=byte_offset,
             content_fingerprint=content_fingerprint,
+            revision=CollectorCheckpoint.revision + 1,
         )
         .execution_options(synchronize_session=False)
     )
@@ -877,7 +1015,10 @@ def save_journal_checkpoint(
     result = session.execute(
         update(CollectorCheckpoint)
         .where(*_checkpoint_snapshot_conditions(expected_checkpoint))
-        .values(journal_cursor=journal_cursor)
+        .values(
+            journal_cursor=journal_cursor,
+            revision=CollectorCheckpoint.revision + 1,
+        )
         .execution_options(synchronize_session=False)
     )
 
@@ -893,3 +1034,232 @@ def save_journal_checkpoint(
         .where(CollectorCheckpoint.source_id == source_id)
         .execution_options(populate_existing=True)
     )
+
+
+def save_generic_checkpoint(
+    session: Session,
+    *,
+    source_id: str,
+    checkpoint_data: dict[str, Any],
+    expected_checkpoint: CheckpointSnapshot | None,
+) -> CollectorCheckpoint:
+    """Compare-and-swap non-secret state for an external collector.
+
+    Store progress and connector metadata only. Authentication credentials,
+    API tokens, private keys, and other secrets belong in a secret store.
+    The supplied value must be a JSON-serializable object.
+    """
+
+    if not isinstance(source_id, str) or not source_id.strip():
+        raise ValueError("source_id cannot be empty")
+
+    if not isinstance(checkpoint_data, dict):
+        raise ValueError("checkpoint_data must be a JSON object")
+
+    try:
+        serialized = json.dumps(
+            checkpoint_data,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        validated_data = json.loads(serialized)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "checkpoint_data must contain only JSON-compatible values"
+        ) from None
+
+    if expected_checkpoint is None:
+        return _insert_checkpoint(
+            session,
+            CollectorCheckpoint(
+                source_id=source_id,
+                byte_offset=0,
+                checkpoint_data=validated_data,
+            ),
+        )
+
+    if expected_checkpoint.source_id != source_id:
+        raise ValueError("Checkpoint snapshot source_id does not match.")
+
+    result = session.execute(
+        update(CollectorCheckpoint)
+        .where(*_checkpoint_snapshot_conditions(expected_checkpoint))
+        .values(
+            checkpoint_data=validated_data,
+            revision=CollectorCheckpoint.revision + 1,
+        )
+        .execution_options(synchronize_session=False)
+    )
+
+    if result.rowcount != 1:
+        raise CheckpointConflictError(
+            f"Checkpoint changed during collection: {source_id}"
+        )
+
+    session.flush()
+
+    return session.scalar(
+        select(CollectorCheckpoint)
+        .where(CollectorCheckpoint.source_id == source_id)
+        .execution_options(populate_existing=True)
+    )
+
+
+class ConnectorNotFoundError(Exception):
+    """Raised when a requested connector does not exist."""
+
+
+def _validate_connector_name(name: str) -> str:
+    if not isinstance(name, str) or not name.strip():
+        raise ValueError("name must be a non-empty string")
+    if name != name.strip():
+        raise ValueError("name must not contain leading or trailing whitespace")
+    if len(name) > 100:
+        raise ValueError("name cannot exceed 100 characters")
+    return name
+
+
+def _validate_connector_type(connector_type: str) -> str:
+    if not isinstance(connector_type, str) or not connector_type.strip():
+        raise ValueError("connector_type must be a non-empty string")
+    if connector_type != connector_type.strip():
+        raise ValueError(
+            "connector_type must not contain leading or trailing whitespace"
+        )
+    if len(connector_type) > 64:
+        raise ValueError("connector_type cannot exceed 64 characters")
+    return connector_type
+
+
+def _validate_connector_configuration(
+    configuration: dict[str, Any],
+) -> dict[str, Any]:
+    if not isinstance(configuration, dict):
+        raise ValueError("configuration must be a JSON object")
+
+    try:
+        serialized = json.dumps(
+            configuration,
+            ensure_ascii=False,
+            allow_nan=False,
+            separators=(",", ":"),
+        )
+        return json.loads(serialized)
+    except (TypeError, ValueError):
+        raise ValueError(
+            "configuration must contain only JSON-compatible values"
+        ) from None
+
+
+def create_connector(
+    session: Session,
+    *,
+    name: str,
+    connector_type: str,
+    configuration: dict[str, Any],
+    created_by_user_id: str,
+    enabled: bool = False,
+) -> ConnectorRegistry:
+    """Register a connector without starting its collection process.
+
+    The caller owns the transaction and must commit or roll it back.
+    Duplicate names are reported by the database uniqueness constraint.
+    """
+
+    name = _validate_connector_name(name)
+    connector_type = _validate_connector_type(connector_type)
+    configuration = _validate_connector_configuration(configuration)
+
+    if not isinstance(created_by_user_id, str) or not created_by_user_id:
+        raise ValueError("created_by_user_id must be a non-empty string")
+
+    if not isinstance(enabled, bool):
+        raise ValueError("enabled must be a boolean")
+
+    record = ConnectorRegistry(
+        name=name,
+        connector_type=connector_type,
+        configuration=configuration,
+        created_by_user_id=created_by_user_id,
+        enabled=enabled,
+    )
+
+    session.add(record)
+    session.flush()
+    return record
+
+
+def get_connector(
+    session: Session,
+    connector_id: str,
+) -> ConnectorRegistry | None:
+    """Retrieve a registered connector by its ID."""
+
+    return session.get(ConnectorRegistry, connector_id)
+
+
+def list_connectors(
+    session: Session,
+    *,
+    limit: int = 50,
+    offset: int = 0,
+) -> list[ConnectorRegistry]:
+    """List registered connectors with stable pagination."""
+
+    if not isinstance(limit, int) or isinstance(limit, bool) or limit < 1:
+        raise ValueError("limit must be a positive integer")
+
+    if not isinstance(offset, int) or isinstance(offset, bool) or offset < 0:
+        raise ValueError("offset cannot be negative")
+
+    statement = (
+        select(ConnectorRegistry)
+        .order_by(
+            ConnectorRegistry.created_at.desc(),
+            ConnectorRegistry.connector_id.asc(),
+        )
+        .limit(limit)
+        .offset(offset)
+    )
+
+    return list(session.scalars(statement).all())
+
+
+def update_connector(
+    session: Session,
+    connector_id: str,
+    *,
+    name: str | None = None,
+    configuration: dict[str, Any] | None = None,
+    enabled: bool | None = None,
+) -> ConnectorRegistry:
+    """Update mutable connector settings without starting or stopping it.
+
+    Pass only fields that should change. The connector type and creator
+    identity are immutable after registration.
+    """
+
+    record = get_connector(session, connector_id)
+
+    if record is None:
+        raise ConnectorNotFoundError(
+            f"Connector not found: {connector_id}"
+        )
+
+    if name is not None:
+        record.name = _validate_connector_name(name)
+
+    if configuration is not None:
+        record.configuration = _validate_connector_configuration(
+            configuration
+        )
+
+    if enabled is not None:
+        if not isinstance(enabled, bool):
+            raise ValueError("enabled must be a boolean")
+        record.enabled = enabled
+
+    record.updated_at = utc_now()
+    session.flush()
+    return record

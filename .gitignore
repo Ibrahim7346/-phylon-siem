@@ -39,3 +39,6 @@ Thumbs.db
 
 # Local databases and backups
 /data/
+
+# Backup files
+*.bak

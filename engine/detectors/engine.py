@@ -67,12 +67,15 @@ class DetectionEngine:
     def process(
         self,
         events: list[SecurityEvent],
+        *,
+        rules: list[DetectionRule] | None = None,
     ) -> list[Detection]:
-        """Execute all registered rules against an event batch."""
+        """Execute selected rules, or all registered rules by default."""
 
         results = []
+        active_rules = self.rules if rules is None else rules
 
-        for rule in self.rules:
+        for rule in active_rules:
             detections = rule(events)
 
             for detection in detections:

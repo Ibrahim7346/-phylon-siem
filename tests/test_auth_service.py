@@ -19,8 +19,13 @@ from engine.auth.service import (
     validate_session,
 )
 from engine.auth.tokens import hash_session_token
+from engine.auth.ingestion_service import (
+    IngestionTokenError,
+    create_ingestion_token,
+    validate_ingestion_token,
+)
 from engine.database.base import Base
-from engine.database.models import AnalystSession, AnalystUser
+from engine.database.models import AnalystSession, AnalystUser, IngestionToken
 
 
 @pytest.fixture
@@ -519,3 +524,51 @@ def test_update_analyst_prevents_admin_self_demotion(auth_engine):
                 role="analyst",
                 actor_user_id=admin.user_id,
             )
+
+
+@pytest.mark.parametrize(
+    "account_changes",
+    [
+        {"role": "analyst"},
+        {"enabled": False},
+    ],
+    ids=["admin-demotion", "admin-disable"],
+)
+def test_losing_admin_access_revokes_issued_ingestion_tokens(
+    auth_engine,
+    account_changes,
+):
+    with Session(auth_engine) as session:
+        admin = create_analyst(
+            session,
+            "tokenissuer",
+            "Strong-Test-Password-123!",
+            role="admin",
+        )
+        create_analyst(
+            session,
+            "secondadmin",
+            "Strong-Test-Password-456!",
+            role="admin",
+        )
+
+        token_record, raw_token = create_ingestion_token(
+            session,
+            label="Production collector",
+            created_by_user_id=admin.user_id,
+        )
+        session.commit()
+
+        update_analyst(
+            session,
+            admin.user_id,
+            **account_changes,
+        )
+        session.commit()
+
+        revoked_token = session.get(IngestionToken, token_record.token_id)
+        assert revoked_token is not None
+        assert revoked_token.revoked_at is not None
+
+        with pytest.raises(IngestionTokenError):
+            validate_ingestion_token(session, raw_token)

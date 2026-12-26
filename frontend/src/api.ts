@@ -1,14 +1,21 @@
 import type {
   Analyst,
   AnalystTokenResponse,
+  Connector,
+  ConnectorCreate,
+  ConnectorRuntime,
+  ConnectorUpdate,
   Detection,
   DetectionDetail,
+  DetectionRule,
   EventSeverity,
   EventRecord,
   EventRecordDetail,
   Incident,
-  IncidentAuditEvent,
+  IncidentDetail,
+  IncidentStatistics,
   IncidentStatus,
+  AIAnalysisRecord,
 } from './types'
 
 const API_BASE = '/api/v1'
@@ -122,6 +129,10 @@ export function getDetectionDetail(
   )
 }
 
+export function getIncidentStatistics(): Promise<IncidentStatistics> {
+  return request<IncidentStatistics>('/incidents/statistics')
+}
+
 export function getIncidents(filters: {
   limit?: number
   offset?: number
@@ -139,11 +150,11 @@ export function getIncidents(filters: {
   return request<Incident[]>(`/incidents${query ? `?${query}` : ''}`)
 }
 
-export function getIncidentTimeline(
+export function getIncidentDetail(
   incidentId: string,
-): Promise<IncidentAuditEvent[]> {
-  return request<IncidentAuditEvent[]>(
-    `/incidents/${encodeURIComponent(incidentId)}/timeline`,
+): Promise<IncidentDetail> {
+  return request<IncidentDetail>(
+    `/incidents/${encodeURIComponent(incidentId)}`,
   )
 }
 
@@ -152,6 +163,7 @@ export function getEvents(filters: {
   offset?: number
   search?: string
   source_type?: string
+  severity?: string
 } = {}): Promise<EventRecord[]> {
   const params = new URLSearchParams()
 
@@ -161,9 +173,90 @@ export function getEvents(filters: {
   if (filters.source_type?.trim()) {
     params.set('source_type', filters.source_type.trim())
   }
+  if (filters.severity?.trim()) {
+    params.set('severity', filters.severity.trim().toLowerCase())
+  }
 
   const query = params.toString()
   return request<EventRecord[]>(`/events${query ? `?${query}` : ''}`)
+}
+
+
+export function getEventCount(filters: {
+  search?: string
+  source_type?: string
+  severity?: string
+} = {}): Promise<{ total: number }> {
+  const params = new URLSearchParams()
+
+  if (filters.search?.trim()) params.set('search', filters.search.trim())
+  if (filters.source_type?.trim()) {
+    params.set('source_type', filters.source_type.trim())
+  }
+  if (filters.severity?.trim()) {
+    params.set('severity', filters.severity.trim().toLowerCase())
+  }
+
+  const query = params.toString()
+  return request<{ total: number }>(`/events/count${query ? `?${query}` : ''}`)
+}
+
+export function getEventSourceTypes(): Promise<string[]> {
+  return request<string[]>('/events/source-types')
+}
+
+
+export async function exportEvents(filters: {
+  search?: string
+  source_type?: string
+  severity?: string
+} = {}): Promise<void> {
+  const params = new URLSearchParams()
+
+  if (filters.search?.trim()) params.set('search', filters.search.trim())
+  if (filters.source_type?.trim()) {
+    params.set('source_type', filters.source_type.trim())
+  }
+  if (filters.severity?.trim()) {
+    params.set('severity', filters.severity.trim().toLowerCase())
+  }
+
+  const query = params.toString()
+  const token = getStoredToken()
+  const headers = new Headers({ Accept: 'text/csv' })
+
+  if (token) headers.set('Authorization', `Bearer ${token}`)
+
+  const response = await fetch(
+    `${API_BASE}/events/export${query ? `?${query}` : ''}`,
+    { headers },
+  )
+
+  if (!response.ok) {
+    let message = `Export failed (${response.status})`
+
+    try {
+      const body = await response.json() as { detail?: string }
+      if (body.detail) message = body.detail
+    } catch {
+      // Keep the HTTP status message when the response is not JSON.
+    }
+
+    if (response.status === 401) clearToken()
+    throw new Error(message)
+  }
+
+  const blob = await response.blob()
+  const url = URL.createObjectURL(blob)
+  const link = document.createElement('a')
+
+  link.href = url
+  link.download = 'phylon-events.csv'
+  document.body.appendChild(link)
+  link.click()
+  link.remove()
+
+  window.setTimeout(() => URL.revokeObjectURL(url), 1000)
 }
 
 export function getEventDetail(eventId: string): Promise<EventRecordDetail> {
@@ -179,4 +272,90 @@ export function getHealth(): Promise<{ status: string }> {
     }
     return response.json() as Promise<{ status: string }>
   })
+}
+
+
+export function getDetectionRules(): Promise<DetectionRule[]> {
+  return request<DetectionRule[]>('/detection-rules')
+}
+
+export interface DetectionRuleUpdate {
+  enabled?: boolean
+  threshold?: number | null
+  window_seconds?: number | null
+}
+
+export function updateDetectionRule(
+  ruleId: string,
+  update: DetectionRuleUpdate,
+): Promise<DetectionRule> {
+  return request<DetectionRule>(
+    `/admin/detection-rules/${encodeURIComponent(ruleId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(update),
+    },
+  )
+}
+
+
+export function getConnectors(filters: {
+  limit?: number
+  offset?: number
+} = {}): Promise<Connector[]> {
+  const params = new URLSearchParams()
+
+  if (filters.limit !== undefined) params.set('limit', String(filters.limit))
+  if (filters.offset !== undefined) params.set('offset', String(filters.offset))
+
+  const query = params.toString()
+  return request<Connector[]>(`/connectors${query ? `?${query}` : ''}`)
+}
+
+export function getConnectorRuntime(
+  connectorId: string,
+): Promise<ConnectorRuntime> {
+  return request<ConnectorRuntime>(
+    `/connectors/${encodeURIComponent(connectorId)}/runtime`,
+  )
+}
+
+export function createConnector(
+  connector: ConnectorCreate,
+): Promise<Connector> {
+  return request<Connector>('/admin/connectors', {
+    method: 'POST',
+    body: JSON.stringify(connector),
+  })
+}
+
+export function updateConnector(
+  connectorId: string,
+  update: ConnectorUpdate,
+): Promise<Connector> {
+  return request<Connector>(
+    `/admin/connectors/${encodeURIComponent(connectorId)}`,
+    {
+      method: 'PATCH',
+      body: JSON.stringify(update),
+    },
+  )
+}
+
+
+export function getIncidentAIAnalyses(
+  incidentId: string,
+): Promise<AIAnalysisRecord[]> {
+  return request<AIAnalysisRecord[]>(
+    `/incidents/${encodeURIComponent(incidentId)}/ai-analysis`,
+  )
+}
+
+export function requestIncidentAIAnalysis(
+  incidentId: string,
+): Promise<AIAnalysisRecord> {
+  return request<AIAnalysisRecord>(
+    `/incidents/${encodeURIComponent(incidentId)}/ai-analysis`,
+    { method: 'POST' },
+  )
 }

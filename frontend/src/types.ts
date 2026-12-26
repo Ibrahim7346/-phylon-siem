@@ -80,6 +80,12 @@ export interface IncidentAuditEvent {
   details: Record<string, unknown>
 }
 
+export interface IncidentDetail {
+  incident: Incident
+  detections: DetectionDetail[]
+  timeline: IncidentAuditEvent[]
+}
+
 export interface EventRecord {
   event_id: string
   source_id: string
@@ -95,4 +101,116 @@ export interface EventRecord {
 
 export interface EventRecordDetail extends EventRecord {
   raw_payload: string
+}
+
+export interface DetectionRule {
+  rule_id: string
+  name: string
+  description: string
+  data_source: string
+  default_enabled: boolean
+  enabled: boolean
+  default_threshold: number | null
+  default_window_seconds: number | null
+  threshold: number | null
+  window_seconds: number | null
+}
+
+
+export type ConnectorType = 'wazuh_jsonl'
+
+export type ConnectorRuntimeState =
+  | 'starting'
+  | 'running'
+  | 'degraded'
+  | 'failed'
+  | 'stopped'
+  | 'not_running'
+
+export interface WazuhJSONLConfiguration {
+  jsonl_path: string
+  manager_name: string | null
+}
+
+export interface Connector {
+  connector_id: string
+  name: string
+  connector_type: ConnectorType
+  enabled: boolean
+  configuration: WazuhJSONLConfiguration
+  created_at: string
+  updated_at: string
+}
+
+export interface ConnectorRuntime {
+  connector_id: string
+  name: string
+  status: ConnectorRuntimeState
+  last_run_at: string | null
+  last_success_at: string | null
+  consecutive_failures: number
+}
+
+export interface ConnectorCreate {
+  name: string
+  connector_type: ConnectorType
+  enabled: boolean
+  configuration: WazuhJSONLConfiguration
+}
+
+export interface ConnectorUpdate {
+  name?: string
+  enabled?: boolean
+  configuration?: WazuhJSONLConfiguration
+}
+
+export interface IncidentStatistics {
+  total: number
+  statuses: {
+    open: number
+    investigating: number
+    resolved: number
+  }
+  severity: {
+    info: number
+    low: number
+    medium: number
+    high: number
+    critical: number
+  }
+}
+
+
+export interface AIEvidenceReference {
+  evidence_type: 'event' | 'detection'
+  evidence_id: string
+}
+
+export interface AIFinding {
+  title: string
+  description: string
+  severity: EventSeverity
+  confidence: 'low' | 'medium' | 'high'
+  evidence_references: AIEvidenceReference[]
+}
+
+export interface AIAnalysisResult {
+  summary: string
+  findings: AIFinding[]
+  uncertainties: string[]
+  recommended_steps: string[]
+}
+
+export interface AIAnalysisRecord {
+  analysis_id: string
+  incident_id: string
+  provider: string
+  model: string
+  prompt_version: string
+  evidence_snapshot_version: string
+  evidence_snapshot_hash: string
+  status: 'succeeded' | 'failed'
+  failure_code: string | null
+  result: AIAnalysisResult | null
+  created_at: string
 }

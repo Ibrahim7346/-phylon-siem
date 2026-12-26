@@ -4,6 +4,7 @@ from uuid import uuid4
 
 from sqlalchemy import (
     BigInteger,
+    Boolean,
     CheckConstraint,
     DDL,
     ForeignKey,
@@ -12,6 +13,7 @@ from sqlalchemy import (
     JSON,
     String,
     Text,
+    text,
     UniqueConstraint,
     event,
 )
@@ -237,6 +239,20 @@ class CollectorCheckpoint(Base):
         nullable=True,
     )
 
+    checkpoint_data: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+        server_default=text("'{}'"),
+    )
+
+    revision: Mapped[int] = mapped_column(
+        Integer,
+        nullable=False,
+        default=0,
+        server_default=text("0"),
+    )
+
     updated_at: Mapped[datetime] = mapped_column(
         UTCDateTime(),
         nullable=False,
@@ -248,6 +264,10 @@ class CollectorCheckpoint(Base):
         CheckConstraint(
             "byte_offset >= 0",
             name="ck_collector_checkpoint_byte_offset",
+        ),
+        CheckConstraint(
+            "revision >= 0",
+            name="ck_collector_checkpoint_revision",
         ),
     )
 
@@ -291,6 +311,11 @@ class EventRecord(Base):
     content_hash: Mapped[str] = mapped_column(
         String(64),
         nullable=False,
+    )
+
+    record_integrity_hash: Mapped[str | None] = mapped_column(
+        String(64),
+        nullable=True,
     )
 
     schema_version: Mapped[str] = mapped_column(
@@ -479,6 +504,16 @@ class SecurityAuditEvent(Base):
         default=dict,
     )
 
+    previous_integrity_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    integrity_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
     __table_args__ = (
         CheckConstraint(
             "length(action) > 0",
@@ -650,3 +685,325 @@ class AnalystSession(Base):
         Index("ix_analyst_sessions_user_id", "user_id"),
         Index("ix_analyst_sessions_expires_at", "expires_at"),
     )
+
+
+
+class IngestionToken(Base):
+    """Scoped API credential for submitting event batches; raw token is never stored."""
+
+    __tablename__ = "ingestion_tokens"
+
+    token_id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    label: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+    )
+
+    token_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+        unique=True,
+    )
+
+    created_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("analyst_users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+
+    expires_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+    )
+
+    last_used_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
+
+    revoked_at: Mapped[datetime | None] = mapped_column(
+        UTCDateTime(),
+        nullable=True,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(label) BETWEEN 1 AND 100",
+            name="ck_ingestion_token_label_length",
+        ),
+        CheckConstraint(
+            "label = trim(label)",
+            name="ck_ingestion_token_label_trimmed",
+        ),
+        CheckConstraint(
+            "length(token_hash) = 64",
+            name="ck_ingestion_token_hash_length",
+        ),
+        CheckConstraint(
+            "expires_at > created_at",
+            name="ck_ingestion_token_expiry",
+        ),
+        CheckConstraint(
+            "revoked_at IS NULL OR revoked_at >= created_at",
+            name="ck_ingestion_token_revocation",
+        ),
+        Index("ix_ingestion_tokens_creator", "created_by_user_id"),
+        Index("ix_ingestion_tokens_expiry", "expires_at"),
+    )
+
+
+class ConnectorRegistry(Base):
+    """Administrative registry for configured external security connectors."""
+
+    __tablename__ = "connector_registry"
+
+    connector_id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    name: Mapped[str] = mapped_column(
+        String(100),
+        nullable=False,
+        unique=True,
+    )
+
+    connector_type: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=False,
+    )
+
+    configuration: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+        default=dict,
+    )
+
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    created_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("analyst_users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "length(name) BETWEEN 1 AND 100",
+            name="ck_connector_registry_name_length",
+        ),
+        CheckConstraint(
+            "name = trim(name)",
+            name="ck_connector_registry_name_trimmed",
+        ),
+        CheckConstraint(
+            "length(connector_type) BETWEEN 1 AND 64",
+            name="ck_connector_registry_type_length",
+        ),
+        CheckConstraint(
+            "connector_type = trim(connector_type)",
+            name="ck_connector_registry_type_trimmed",
+        ),
+    )
+
+
+class DetectionRuleSetting(Base):
+    """Persisted administrator override for a built-in detection rule."""
+
+    __tablename__ = "detection_rule_settings"
+
+    rule_id: Mapped[str] = mapped_column(
+        String(100),
+        primary_key=True,
+    )
+
+    enabled: Mapped[bool] = mapped_column(
+        Boolean,
+        nullable=False,
+        default=True,
+    )
+
+    threshold: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+
+    window_seconds: Mapped[int | None] = mapped_column(
+        Integer,
+        nullable=True,
+        default=None,
+    )
+
+    updated_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+        onupdate=utc_now,
+    )
+
+    updated_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("analyst_users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+
+class AIAnalysisRecord(Base):
+    """Immutable, evidence-grounded AI analysis of a PHYLON incident."""
+
+    __tablename__ = "ai_analysis_records"
+
+    analysis_id: Mapped[str] = mapped_column(
+        String(36),
+        primary_key=True,
+        default=lambda: str(uuid4()),
+    )
+
+    incident_id: Mapped[str] = mapped_column(
+        ForeignKey("incidents.incident_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    requested_by_user_id: Mapped[str] = mapped_column(
+        ForeignKey("analyst_users.user_id", ondelete="RESTRICT"),
+        nullable=False,
+    )
+
+    provider: Mapped[str] = mapped_column(String(64), nullable=False)
+    model: Mapped[str] = mapped_column(String(128), nullable=False)
+    prompt_version: Mapped[str] = mapped_column(
+        String(40),
+        nullable=False,
+    )
+
+    evidence_snapshot_version: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    evidence_snapshot: Mapped[dict[str, Any]] = mapped_column(
+        JSON,
+        nullable=False,
+    )
+
+    evidence_snapshot_hash: Mapped[str] = mapped_column(
+        String(64),
+        nullable=False,
+    )
+
+    result: Mapped[dict[str, Any] | None] = mapped_column(
+        JSON(none_as_null=True),
+        nullable=True,
+        default=None,
+    )
+
+    status: Mapped[str] = mapped_column(
+        String(20),
+        nullable=False,
+    )
+
+    failure_code: Mapped[str | None] = mapped_column(String(50))
+
+    created_at: Mapped[datetime] = mapped_column(
+        UTCDateTime(),
+        nullable=False,
+        default=utc_now,
+    )
+
+    __table_args__ = (
+        CheckConstraint(
+            "status IN ('succeeded', 'failed')",
+            name="ck_ai_analysis_status",
+        ),
+        CheckConstraint(
+            "length(provider) BETWEEN 1 AND 64",
+            name="ck_ai_analysis_provider_length",
+        ),
+        CheckConstraint(
+            "length(model) BETWEEN 1 AND 128",
+            name="ck_ai_analysis_model_length",
+        ),
+        CheckConstraint(
+            "length(prompt_version) BETWEEN 1 AND 40",
+            name="ck_ai_analysis_prompt_version_length",
+        ),
+        CheckConstraint(
+            "length(evidence_snapshot_version) BETWEEN 1 AND 20",
+            name="ck_ai_analysis_snapshot_version_length",
+        ),
+        CheckConstraint(
+            "length(evidence_snapshot_hash) = 64",
+            name="ck_ai_analysis_snapshot_hash",
+        ),
+        CheckConstraint(
+            "(status = 'succeeded' AND result IS NOT NULL "
+            "AND failure_code IS NULL) OR "
+            "(status = 'failed' AND result IS NULL "
+            "AND failure_code IS NOT NULL)",
+            name="ck_ai_analysis_failure_state",
+        ),
+        Index(
+            "ix_ai_analysis_incident_timeline",
+            "incident_id",
+            "created_at",
+        ),
+        Index(
+            "ix_ai_analysis_requester_timeline",
+            "requested_by_user_id",
+            "created_at",
+        ),
+    )
+
+
+event.listen(
+    AIAnalysisRecord.__table__,
+    "after_create",
+    DDL("""
+        CREATE TRIGGER IF NOT EXISTS
+        trg_ai_analysis_records_no_update
+        BEFORE UPDATE ON ai_analysis_records
+        BEGIN
+            SELECT RAISE(ABORT, 'AI analysis records are immutable');
+        END
+    """).execute_if(dialect="sqlite"),
+)
+
+event.listen(
+    AIAnalysisRecord.__table__,
+    "after_create",
+    DDL("""
+        CREATE TRIGGER IF NOT EXISTS
+        trg_ai_analysis_records_no_delete
+        BEFORE DELETE ON ai_analysis_records
+        BEGIN
+            SELECT RAISE(ABORT, 'AI analysis records are immutable');
+        END
+    """).execute_if(dialect="sqlite"),
+)

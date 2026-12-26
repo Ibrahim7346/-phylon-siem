@@ -5,8 +5,11 @@ from sqlalchemy.orm import sessionmaker
 
 from engine.database.base import Base
 from engine.database.migrations import (
+    migrate_connector_registry,
     migrate_detection_id_width,
+    migrate_ingestion_tokens,
     migrate_security_audit_events,
+    migrate_ai_analysis_records,
 )
 
 
@@ -16,7 +19,20 @@ DATABASE_PATH = DATABASE_DIR / "phylon.db"
 
 DATABASE_URL = f"sqlite:///{DATABASE_PATH}"
 
-DATABASE_DIR.mkdir(parents=True, exist_ok=True)
+
+def _secure_database_directory(path: Path) -> None:
+    """Restrict database directory access to its owning user."""
+    path.mkdir(mode=0o700, parents=True, exist_ok=True)
+    path.chmod(0o700)
+
+
+def _secure_database_file(path: Path) -> None:
+    """Restrict database file access to its owning user."""
+    if path.exists():
+        path.chmod(0o600)
+
+
+_secure_database_directory(DATABASE_DIR)
 
 engine = create_engine(
     DATABASE_URL,
@@ -31,6 +47,7 @@ def enable_foreign_keys(dbapi_connection, connection_record):
     cursor = dbapi_connection.cursor()
     cursor.execute("PRAGMA foreign_keys=ON")
     cursor.close()
+    _secure_database_file(DATABASE_PATH)
 
 
 SessionLocal = sessionmaker(
@@ -89,4 +106,15 @@ def create_tables() -> None:
     _ensure_collector_checkpoint_fingerprint(engine)
     _ensure_collector_checkpoint_journal_cursor(engine)
     migrate_detection_id_width(engine)
+    from engine.database.migrations import migrate_detection_rule_parameters
+    migrate_detection_rule_parameters(engine)
     migrate_security_audit_events(engine)
+    from engine.database.migrations import migrate_security_audit_integrity
+    migrate_security_audit_integrity(engine)
+    from engine.database.migrations import migrate_event_record_integrity
+    migrate_event_record_integrity(engine)
+    from engine.database.migrations import migrate_collector_checkpoint_state
+    migrate_collector_checkpoint_state(engine)
+    migrate_connector_registry(engine)
+    migrate_ingestion_tokens(engine)
+    migrate_ai_analysis_records(engine)

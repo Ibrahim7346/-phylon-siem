@@ -71,12 +71,19 @@ journal. The Windows JSONL collector consumes exported Windows event-log
 files. These sources are controlled outside the PHYLON processing
 pipeline and must be treated as external input.
 
+The optional Wazuh adapter reads the manager's JSONL alert file. Wazuh
+controls the source file and its contents; PHYLON must treat every record
+as untrusted input even when it originates from a locally installed manager.
+The adapter does not communicate with the Wazuh API or issue commands to agents.
+
 ### 4.5 Checkpoint Boundary
 
 Collector checkpoints are stored in the PHYLON SQLite database. File
 identity, byte offsets, content fingerprints, and journal cursors determine
 where incremental collection resumes. Unauthorized modification of this
 state could cause source records to be skipped or collected again.
+Wazuh alert ingestion uses the same checkpoint mechanism and must protect
+the source file and checkpoint state against unauthorized modification.
 
 ## 5. Threat Actors
 
@@ -94,19 +101,19 @@ Potential threat actors include:
 |---|---|---|
 | Malformed event submissions | Processing errors or unexpected behaviour | Pydantic request validation |
 | Oversized event batches | Resource exhaustion | Maximum batch size of 500 events |
-| Unauthorized API access | Unauthorized retrieval or modification of analyst-accessible records | Analyst login, bearer sessions, and role-based authorization protect analyst and administrative routes; event ingestion remains a separate public endpoint and needs collector authentication before untrusted remote exposure |
+| Unauthorized API access | Unauthorized retrieval, modification, or event submission | Analyst login, bearer sessions, and role-based authorization protect analyst and administrative routes; HTTP event ingestion requires a dedicated bearer token with a separate lifecycle and ingestion-only scope |
 | Login guessing and credential stuffing | Account compromise or API resource exhaustion | In-memory rolling-window limits: 5 failed attempts per source-IP/username pair and 10 per source IP within 5 minutes; throttled requests receive HTTP 429 and Retry-After |
-| API abuse or request flooding | Service degradation | Login throttling does not rate-limit all API routes or event ingestion; broader request controls remain necessary |
+| API abuse or request flooding | Service degradation | Login throttling and dedicated process-local ingestion limits protect their respective endpoints; other API routes still require broader request controls and deployment-level protection |
 | SQL injection | Unauthorized database access or modification | ORM queries reduce risk when safely parameterized; raw SQL and query construction still require review |
-| Database compromise | Exposure or modification of raw telemetry, normalized events, detections, incidents, associations, and checkpoints | Host-level database protection is required |
+| Database compromise | Exposure or modification of raw telemetry, normalized events, detections, incidents, associations, and checkpoints | Database directories are restricted to mode 700 and database files to mode 600; protection still depends on host and privileged-user security |
 | Detection manipulation | False or missed security findings | Detection logic and input validation require continued testing |
-| Sensitive information exposure | Disclosure of security events or incident details | Analyst and administrative routes require authentication and role checks; event ingestion remains public, and host/database protections are still required |
-| Application failure during processing | Incomplete processing or inconsistent state | Collected-event persistence, event associations, detections, incidents, and checkpoint advancement are transactional; detection state is restored on failure |
+| Sensitive information exposure | Disclosure of security events or incident details | Analyst and administrative routes require authentication and role checks; event ingestion requires a dedicated ingestion token; security-sensitive operations are audited; host/database protections are still required |
+| Application failure during processing | Incomplete processing or inconsistent state | Evidence-bearing batch persistence, event associations, detections, incidents, and checkpoint advancement are transactional; detection state is restored on failure. Legacy incremental collectors without collected-event evidence use separate processing and checkpoint transactions. |
 | Log or journal tampering | Missing, altered, or misleading telemetry | Source integrity depends on host-level access controls; PHYLON does not independently verify source authenticity |
 | Invalid or expired journal cursor | Journal collection may stop until the cursor problem is addressed | Collection raises an error; automatic cursor recovery is not implemented |
 | Journal retention or bounded initial collection | Older events may not be collected | Initial journal collection is limited to the latest 5,000 entries by default; journal retention is controlled by the host |
-| Checkpoint modification | Records may be skipped or reprocessed | Checkpoints are stored in SQLite; protection depends on host and database-file access controls |
-| Configuration or secret exposure | Unauthorized access to protected services | An environment configuration template exists; secret handling requires review |
+| Checkpoint modification | Records may be skipped or reprocessed | Checkpoints are stored in SQLite; restrictive database directory and file permissions reduce access by other local users, but privileged host access remains a risk |
+| Configuration or secret exposure | Unauthorized access to protected services | Environment files are excluded by Git ignore rules and database files are locally restricted; centralized secret management and deployment-specific secret review remain necessary |
 
 ## 7. Existing Security Measures
 
@@ -120,18 +127,36 @@ The current implementation includes:
   username enumeration.
 - In-memory login throttling by source IP and IP/username pair, with
   temporary HTTP 429 responses and Retry-After headers.
+- Dedicated HTTP event-ingestion bearer tokens, separate from analyst
+  sessions, with administrator-only creation, listing, and revocation.
+- Ingestion tokens are stored as SHA-256 hashes and have configurable
+  expiry; tokens issued by an administrator are revoked when that account
+  is disabled or demoted.
+- Process-local ingestion rate limits by token and source IP, with HTTP 429
+  responses and Retry-After headers.
 - Pydantic validation of incoming API requests.
 - A maximum event batch size of 500.
 - SQLAlchemy-based database operations.
 - SQLite foreign-key enforcement.
 - Transactional persistence of collected raw and normalized events,
-  detections, event associations, incidents, and collector checkpoints.
+  detections, event associations, incidents, and checkpoints for
+  evidence-bearing collector batches.
 - Detection-engine state restoration when processing fails.
 - Optimistic concurrency checks when updating collector checkpoints.
-- Legacy collector fallback checkpoints are saved separately from event
-  processing.
+- Legacy incremental collectors without collected-event evidence retain
+  a compatibility path; their event processing and checkpoint advancement
+  are not committed atomically.
 - Generic error responses for API processing failures.
+- Append-only security audit records for successful security-sensitive operations, including authentication and administrative changes; ordinary application operations cannot update or delete these records through the database triggers.
+- SHA-256 verification of persisted raw-event payloads before evidence is returned by relevant API endpoints. The hash is stored in the same database and is not an independent tamper-proof anchor.
+- Restrictive SQLite directory and database-file permissions (0700 and 0600 respectively).
+- Manual SQLite online backups with integrity verification, private file permissions, and no-overwrite behaviour.
+- Separate-destination database restoration with integrity and foreign-key verification; a recovery drill has been completed.
 - Git ignore rules for environment files and generated database files.
+- Wazuh JSONL alert normalization, incremental collection, deterministic
+  source-record identity, duplicate suppression, and raw-payload hashing.
+- A dedicated Wazuh ingestion runner that disables unrelated PHYLON detection
+  rules for vendor-generated Wazuh alerts by default.
 
 These measures provide a foundation but do not make the application
 production-ready.
@@ -141,16 +166,24 @@ production-ready.
 The following protections are not currently implemented or have not yet
 been verified:
 
-- Authentication for event ingestion and dedicated collector credentials.
-- Rate limiting for routes other than analyst login, including event ingestion.
-- Shared, atomic rate-limit storage for multi-worker or distributed
-  deployments; the current in-memory limiter is process-local, resets on
-  restart, and concurrent requests may pass the check before failures are
-  recorded.
+- Least-privilege Wazuh alert-file access has not yet been configured or
+  verified; the Wazuh manager is not yet installed in this environment.
+- The Wazuh adapter currently performs one ingestion pass when invoked;
+  continuous scheduling and monitoring of collector health are not implemented.
+- Rate limiting for API routes other than analyst login and event
+  ingestion.
+- Shared rate-limit storage for multi-worker or distributed deployments.
+  The ingestion limiter is process-local, uses a thread lock for
+  synchronization within each process, and resets on application restart.
+  Each worker maintains independent counters.
+- Ingestion IP limits use the ASGI request client address and do not trust
+  arbitrary forwarded headers. Behind a reverse proxy, multiple clients may
+  appear to share the proxy address unless trusted-proxy handling is
+  explicitly configured and restricted to known proxies.
 - TLS configuration for remote access.
-- Audit logging for administrative actions.
+- Automated backup scheduling, backup retention, and routine recovery drills.
+- Encrypted backups and off-host or independently protected backup storage.
 - Database encryption at rest.
-- Automated backup and recovery procedures.
 - Centralized secret management.
 - Security monitoring of the PHYLON host itself.
 - Independent verification of Linux log and journal integrity.
@@ -164,16 +197,15 @@ been verified:
 Before considering remote or production deployment, PHYLON should
 prioritize:
 
-1. Add authentication for event ingestion and dedicated collector credentials.
-2. Extend rate limiting to other sensitive API routes and use shared,
+1. Extend rate limiting to other sensitive API routes and use shared,
    atomic storage for multi-worker deployments.
-3. Secure database files and application configuration.
-4. Add audit logging for sensitive operations.
-5. Establish backup and recovery procedures.
-6. Test input validation and detection logic against malicious inputs.
-7. Configure trusted-proxy handling and secure transport before enabling
+2. Implement automated backup scheduling, retention, encrypted off-host
+   copies, and recurring recovery drills.
+3. Review centralized secret management and database encryption options.
+4. Test input validation and detection logic against malicious inputs.
+5. Configure trusted-proxy handling and secure transport before enabling
    remote API access.
-8. Conduct a security review before production deployment.
+6. Conduct an independent security review before production deployment.
 
 ## 10. Scope and Disclaimer
 

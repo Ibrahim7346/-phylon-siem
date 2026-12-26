@@ -21,6 +21,7 @@ from engine.database.repository import (
     MissingDetectionError,
     get_detection,
     get_incident,
+    get_incident_statistics,
     list_detections,
     list_incidents,
     list_incident_audit_events,
@@ -37,6 +38,9 @@ from engine.database.repository import (
     CheckpointConflictError,
     save_collector_checkpoint,
     save_journal_checkpoint,
+    save_generic_checkpoint,
+    EventIntegrityError,
+    verify_event_record_integrity,
 )
 from engine.models.detection import Detection
 from engine.models.collected_event import CollectedEvent
@@ -711,6 +715,61 @@ def test_list_incidents_filters_and_paginates(session):
 
 
 
+def test_get_incident_statistics_counts_all_severities_and_statuses(session):
+    combinations = [
+        (EventSeverity.CRITICAL, "open"),
+        (EventSeverity.HIGH, "investigating"),
+        (EventSeverity.MEDIUM, "resolved"),
+        (EventSeverity.LOW, "open"),
+        (EventSeverity.INFO, "resolved"),
+    ]
+
+    for index, (severity, status) in enumerate(combinations):
+        first = make_detection(
+            rule_id=f"PHY-STATS-{index}-A",
+            event_ids=[f"stats-event-{index}-A"],
+        )
+        second = make_detection(
+            rule_id=f"PHY-STATS-{index}-B",
+            event_ids=[f"stats-event-{index}-B"],
+        )
+
+        save_detection(session, first)
+        save_detection(session, second)
+
+        incident = make_incident([
+            first.detection_id,
+            second.detection_id,
+        ])
+        incident.severity = severity
+        incident.rule_ids = [first.rule_id, second.rule_id]
+        incident.event_ids = first.event_ids + second.event_ids
+
+        record = save_incident(session, incident)
+        record.status = status
+
+    session.commit()
+
+    statistics = get_incident_statistics(session)
+
+    assert statistics == {
+        "total": 5,
+        "statuses": {
+            "open": 2,
+            "investigating": 1,
+            "resolved": 2,
+        },
+        "severity": {
+            "info": 1,
+            "low": 1,
+            "medium": 1,
+            "high": 1,
+            "critical": 1,
+        },
+    }
+
+
+
 def test_save_collector_checkpoint(session):
     checkpoint = save_collector_checkpoint(
         session,
@@ -1370,6 +1429,26 @@ def test_save_event_is_idempotent_for_same_source_record(session):
     assert count == 1
 
 
+
+def test_save_event_rejects_corrupted_existing_duplicate(session):
+    original = make_collected_event()
+    record, created = save_event(session, original)
+    assert created is True
+
+    record.normalized_payload = {
+        **record.normalized_payload,
+        "event_action": "tampered_action",
+    }
+
+    retry = make_collected_event(
+        event_id="different-event-id",
+        raw_payload="Changed payload on retry\\n",
+    )
+
+    with pytest.raises(EventIntegrityError):
+        save_event(session, retry)
+
+
 def test_save_event_rejects_event_id_reused_by_different_source_record(
     session,
 ):
@@ -1625,3 +1704,254 @@ def test_list_incident_audit_events_returns_empty_list_for_unknown_incident(sess
     )
 
     assert events == []
+
+
+def test_save_event_rejects_hash_mismatch_even_if_model_validation_is_bypassed(
+    session,
+):
+    collected = make_collected_event()
+    corrupted = collected.model_copy(
+        update={"content_hash": "0" * 64}
+    )
+
+    with pytest.raises(ValueError, match="content_hash"):
+        save_event(session, corrupted)
+
+    count = session.scalar(
+        select(func.count()).select_from(EventRecord)
+    )
+    assert count == 0
+
+
+def test_saved_event_passes_full_record_integrity_verification(session):
+    collected = make_collected_event()
+
+    record, created = save_event(session, collected)
+
+    assert created is True
+    assert record.record_integrity_hash is not None
+    assert len(record.record_integrity_hash) == 64
+
+    verify_event_record_integrity(record)
+
+
+@pytest.mark.parametrize(
+    ("field_name", "tampered_value"),
+    [
+        ("source_id", "tampered-source"),
+        ("source_record_id", "tampered-record-id"),
+        ("source_type", "tampered-source-type"),
+        ("raw_payload_format", "tampered-format"),
+        ("schema_version", "9.9"),
+        ("normalized_payload", {"event_id": "tampered-event"}),
+    ],
+)
+def test_event_integrity_verification_detects_record_field_tampering(
+    session,
+    field_name,
+    tampered_value,
+):
+    record, _ = save_event(session, make_collected_event())
+
+    setattr(record, field_name, tampered_value)
+
+    with pytest.raises(EventIntegrityError):
+        verify_event_record_integrity(record)
+
+
+def test_event_integrity_verification_detects_timestamp_tampering(session):
+    from datetime import timedelta
+
+    record, _ = save_event(session, make_collected_event())
+    record.event_timestamp += timedelta(seconds=1)
+
+    with pytest.raises(EventIntegrityError):
+        verify_event_record_integrity(record)
+
+
+def test_event_integrity_verification_rejects_missing_record_hash(session):
+    record, _ = save_event(session, make_collected_event())
+    record.record_integrity_hash = None
+
+    with pytest.raises(EventIntegrityError):
+        verify_event_record_integrity(record)
+
+
+def test_generic_checkpoint_create_and_update(session):
+    source_id = "external:wazuh:manager-01"
+
+    initial = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"last_alert_id": "alert-100", "page": 4},
+        expected_checkpoint=None,
+    )
+
+    assert initial.checkpoint_data == {
+        "last_alert_id": "alert-100",
+        "page": 4,
+    }
+    assert initial.revision == 0
+    assert initial.byte_offset == 0
+    assert initial.journal_cursor is None
+
+    updated = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"last_alert_id": "alert-120", "page": 5},
+        expected_checkpoint=checkpoint_snapshot(initial),
+    )
+
+    assert updated.checkpoint_data == {
+        "last_alert_id": "alert-120",
+        "page": 5,
+    }
+    assert updated.revision == 1
+
+
+def test_checkpoint_snapshot_returns_defensive_checkpoint_data(session):
+    initial = save_generic_checkpoint(
+        session,
+        source_id="external:snapshot:immutability",
+        checkpoint_data={
+            "cursor": "original",
+            "nested": {"page": 4},
+        },
+        expected_checkpoint=None,
+    )
+    snapshot = checkpoint_snapshot(initial)
+
+    returned_state = snapshot.checkpoint_data
+    returned_state["cursor"] = "modified"
+    returned_state["nested"]["page"] = 99
+    returned_state["added"] = True
+
+    assert snapshot.checkpoint_data == {
+        "cursor": "original",
+        "nested": {"page": 4},
+    }
+
+
+def test_generic_checkpoint_rejects_stale_snapshot(session):
+    source_id = "external:wazuh:manager-02"
+
+    initial = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"cursor": "first"},
+        expected_checkpoint=None,
+    )
+    stale_snapshot = checkpoint_snapshot(initial)
+
+    save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"cursor": "second"},
+        expected_checkpoint=stale_snapshot,
+    )
+
+    with pytest.raises(CheckpointConflictError):
+        save_generic_checkpoint(
+            session,
+            source_id=source_id,
+            checkpoint_data={"cursor": "stale"},
+            expected_checkpoint=stale_snapshot,
+        )
+
+    current = get_collector_checkpoint(session, source_id)
+    assert current.checkpoint_data == {"cursor": "second"}
+    assert current.revision == 1
+
+
+def test_checkpoint_revision_prevents_aba_stale_update(session):
+    source_id = "external:revision:aba"
+
+    initial = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"cursor": "A"},
+        expected_checkpoint=None,
+    )
+    stale_snapshot = checkpoint_snapshot(initial)
+
+    second = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"cursor": "B"},
+        expected_checkpoint=checkpoint_snapshot(initial),
+    )
+    third = save_generic_checkpoint(
+        session,
+        source_id=source_id,
+        checkpoint_data={"cursor": "A"},
+        expected_checkpoint=checkpoint_snapshot(second),
+    )
+
+    assert third.checkpoint_data == {"cursor": "A"}
+    assert third.revision == 2
+
+    with pytest.raises(CheckpointConflictError):
+        save_generic_checkpoint(
+            session,
+            source_id=source_id,
+            checkpoint_data={"cursor": "stale"},
+            expected_checkpoint=stale_snapshot,
+        )
+
+
+@pytest.mark.parametrize(
+    "invalid_state",
+    [
+        [],
+        "cursor",
+        None,
+        {"value": object()},
+        {"value": float("nan")},
+    ],
+)
+def test_generic_checkpoint_rejects_invalid_state(session, invalid_state):
+    with pytest.raises(ValueError, match="checkpoint_data"):
+        save_generic_checkpoint(
+            session,
+            source_id="external:invalid-state",
+            checkpoint_data=invalid_state,
+            expected_checkpoint=None,
+        )
+
+
+def test_file_and_journal_checkpoint_updates_increment_revision(session):
+    file_source = "linux-auth:/var/log/auth.log"
+    initial_file = save_collector_checkpoint(
+        session,
+        source_id=file_source,
+        device_id=1,
+        inode=2,
+        byte_offset=10,
+        expected_checkpoint=None,
+    )
+
+    updated_file = save_collector_checkpoint(
+        session,
+        source_id=file_source,
+        device_id=1,
+        inode=2,
+        byte_offset=20,
+        expected_checkpoint=checkpoint_snapshot(initial_file),
+    )
+    assert updated_file.revision == 1
+
+    journal_source = "linux-systemd-journal:revision-test"
+    initial_journal = save_journal_checkpoint(
+        session,
+        source_id=journal_source,
+        journal_cursor="cursor-1",
+        expected_checkpoint=None,
+    )
+
+    updated_journal = save_journal_checkpoint(
+        session,
+        source_id=journal_source,
+        journal_cursor="cursor-2",
+        expected_checkpoint=checkpoint_snapshot(initial_journal),
+    )
+    assert updated_journal.revision == 1

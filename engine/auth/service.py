@@ -193,6 +193,11 @@ def update_analyst(
                 "The last enabled administrator cannot be disabled or demoted."
             )
 
+    was_enabled_admin = user.role == "admin" and user.enabled
+    loses_admin_access = was_enabled_admin and (
+        new_role != "admin" or not new_enabled
+    )
+
     access_changed = (
         user.role != new_role or user.enabled != new_enabled
     )
@@ -202,6 +207,13 @@ def update_analyst(
 
     if access_changed:
         revoke_all_user_sessions(db, user.user_id)
+
+    if loses_admin_access:
+        from engine.auth.ingestion_service import (
+            revoke_all_user_ingestion_tokens,
+        )
+
+        revoke_all_user_ingestion_tokens(db, user.user_id)
 
     db.flush()
     return user
