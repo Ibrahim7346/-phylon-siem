@@ -20,12 +20,29 @@ monitoring, and security detections.*
 
 | Resource | What you'll find |
 |---|---|
+| [Installation](docs/installation.md) | Requirements, local setup, first admin, and running Sentinel |
 | [Architecture](docs/architecture.md) | Components, boundaries, and design decisions |
 | [Data flow](docs/data-flow.md) | How telemetry moves through ingestion and processing |
 | [Threat model](docs/threat-model.md) | Trust boundaries, threats, controls, and known limitations |
 | [Linux telemetry](docs/linux-telemetry.md) | Supported Linux telemetry and collector behaviour |
 | [Security policy](SECURITY.md) | How to report a suspected vulnerability responsibly |
 | [Contributing](CONTRIBUTING.md) | Development expectations and validation guidance |
+
+## Quick start
+
+See the [installation guide](docs/installation.md) for the complete setup, database initialization, first administrator provisioning, and troubleshooting steps.
+
+For a local Ubuntu/Debian development setup, the core sequence is:
+
+```bash
+git clone https://github.com/Ibrahim7346/-phylon-siem.git phylon-siem
+cd phylon-siem
+python3.12 -m venv .venv
+.venv/bin/python -m pip install -r requirements.txt
+.venv/bin/uvicorn api.main:app --host 127.0.0.1 --port 8000
+```
+
+In a second terminal, provision the first administrator after the API has initialized the database, then start the frontend with `cd frontend && npm ci && npm run dev -- --host 127.0.0.1`. Follow the installation guide for the exact order and login steps.
 
 ## Current capabilities
 
