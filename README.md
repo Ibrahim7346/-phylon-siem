@@ -35,7 +35,7 @@ See the [installation guide](docs/installation.md) for the complete setup, datab
 For a local Ubuntu/Debian development setup, the core sequence is:
 
 ```bash
-git clone https://github.com/Ibrahim7346/-phylon-siem.git phylon-siem
+git clone https://github.com/Ibrahim7346/phylon-siem.git phylon-siem
 cd phylon-siem
 python3.12 -m venv .venv
 .venv/bin/python -m pip install -r requirements.txt
